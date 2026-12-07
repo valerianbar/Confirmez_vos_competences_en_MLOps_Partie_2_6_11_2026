@@ -12,6 +12,8 @@
 ![Streamlit](https://img.shields.io/badge/Streamlit-dashboard-FF4B4B?logo=streamlit&logoColor=white)
 ![Pydantic](https://img.shields.io/badge/Pydantic-v2-E92063?logo=pydantic&logoColor=white)
 ![Docker](https://img.shields.io/badge/Docker-compose-2496ED?logo=docker&logoColor=white)
+![OpenTelemetry](https://img.shields.io/badge/OpenTelemetry-metrics-425CC7?logo=opentelemetry&logoColor=white)
+![Prometheus](https://img.shields.io/badge/Prometheus-alertes-E6522C?logo=prometheus&logoColor=white)
 [![CI/CD](https://github.com/valerianbar/Confirmez_vos_competences_en_MLOps_Partie_2_6_11_2026/actions/workflows/ci-cd.yml/badge.svg)](https://github.com/valerianbar/Confirmez_vos_competences_en_MLOps_Partie_2_6_11_2026/actions/workflows/ci-cd.yml)
 
 Projet du parcours **OpenClassrooms — Confirmez vos compétences en MLOps (Partie 2)**.
@@ -20,8 +22,8 @@ Chaîne de *machine learning* complète sur les données
 de l'analyse exploratoire au **suivi d'expériences (MLflow)**, à l'**optimisation
 des hyperparamètres** et au **choix d'un seuil de décision métier** (partie 1), puis
 la **mise à disposition du modèle** : **API FastAPI** (entrées validées par **Pydantic**),
-**dashboard Streamlit**, **monitoring des prédictions**, **images Docker** et
-**CI/CD GitHub Actions** (partie 2).
+**dashboard Streamlit**, **monitoring et dérive des données** (PSI, **OpenTelemetry**,
+**Prometheus**), **images Docker** et **CI/CD GitHub Actions** (partie 2).
 
 ---
 
@@ -151,8 +153,9 @@ d'abord exporté vers `artifacts/`.
 
 ```
 MLflow Registry (@champion) ──export_model.py──► artifacts/ ──► API FastAPI ──► Dashboard Streamlit
-                                                                     │
-                                                                     └──► logs/predictions.db (monitoring)
+                                                                     │                  ▲
+                                                                     ├──► logs/predictions.db (journal + dérive)
+                                                                     └──OTLP──► OTel Collector ──► Prometheus
 ```
 
 **1. Exporter le modèle** (à refaire après chaque nouvelle version `champion`) :
@@ -182,6 +185,8 @@ uv run uvicorn api.main:app --reload
 | GET | `/clients/{id}/explain` · POST `/explain` | contributions SHAP regroupées par variable |
 | GET | `/population/{variable}` | distribution d'une variable (remboursé / défaut) |
 | GET | `/monitoring/summary` | volume, taux de refus, latence, dérive du score (PSI) |
+| GET | `/monitoring/drift` | dérive (PSI) des 20 variables suivies et du score, sur les 500 dernières prédictions |
+| GET | `/monitoring/drift/{variable}` | répartition d'une variable suivie : référence vs production |
 | GET · DELETE | `/monitoring/predictions` | journal des prédictions |
 
 Exemple :
@@ -233,8 +238,9 @@ Le dashboard n'interroge que l'API (variable `API_URL`, par défaut `http://127.
   SHAP (les variables qui augmentent ou diminuent le risque).
 - **Comparaison** : position du client dans la distribution des clients remboursés / en défaut.
 - **Simulation** : modifier revenu, crédit, âge, scores externes… et recalculer le score.
-- **Monitoring** : prédictions servies, taux de refus, latence, et **dérive du score (PSI)**
-  par rapport à la référence d'entraînement.
+- **Monitoring** : prédictions servies, taux de refus, latence, **dérive du score et des
+  variables d'entrée (PSI)** par rapport à la référence d'entraînement, et historique des
+  métriques lu dans Prometheus (voir [Dérive et observabilité](#-dérive-et-observabilité-opentelemetry)).
 - **Modèle** : version, métriques MLflow, importance globale des variables.
 
 > **Port 8000 déjà occupé ?** (par exemple par un conteneur Docker : `docker ps`, `lsof -i :8000`)
@@ -250,7 +256,67 @@ Pour alimenter le monitoring (et provoquer une dérive avec `--drift`) :
 
 ```bash
 uv run python scripts/simulate_traffic.py --n 300
-uv run python scripts/simulate_traffic.py --n 150 --drift 0.4   # scores externes -40 % -> PSI en hausse
+uv run python scripts/simulate_traffic.py --n 300 --drift 0.4 --delay 0.25   # scores externes -40 %, étalé dans le temps
+```
+
+## 🌊 Dérive et observabilité (OpenTelemetry)
+
+```
+API FastAPI ──OTLP/HTTP──► OpenTelemetry Collector ──► Prometheus ──► Dashboard Streamlit (historique)
+   │  métriques métier + HTTP                               └──► alertes de dérive (/alerts)
+   └──► journal SQLite (variables suivies) ──► PSI par variable ──► Dashboard (instantané)
+```
+
+**Dérive des données** ([`api/drift.py`](api/drift.py)) : l'API journalise les **20 variables les
+plus importantes** du modèle (et seulement elles : minimisation des données personnelles), puis
+calcule le **PSI** de chacune entre la référence d'entraînement (`reference.parquet`) et les
+**500 dernières prédictions** :
+
+- variable numérique : déciles de la référence ; catégorielle ou drapeau 0/1 : une classe par
+  modalité fréquente (≥ 2 %), plus « autre » pour les modalités rares ou jamais vues ;
+- les **valeurs manquantes** forment une classe : leur hausse est une dérive ;
+- une classe vide d'un seul côté compte pour une demi-observation (et non un plancher fixe du
+  type 1e-6, qui fait exploser le PSI dès qu'une modalité manque dans un petit échantillon).
+
+Lecture : < 0,1 stable · 0,1 à 0,25 dérive modérée · > 0,25 dérive forte. Sous ~500 prédictions,
+le bruit d'échantillonnage peut à lui seul atteindre 0,1. Même sans dérive simulée, les clients
+de `application_test` diffèrent de l'entraînement sur `NAME_CONTRACT_TYPE` (≈ 1 % de crédits
+renouvelables contre 9,5 %, PSI ≈ 0,2) : c'est une vraie dérive du jeu de test.
+
+**OpenTelemetry** ([`api/telemetry.py`](api/telemetry.py)) : l'API publie ses métriques en OTLP
+vers un **OpenTelemetry Collector**, qui les expose à **Prometheus** :
+
+| Métrique OpenTelemetry | Nom Prometheus | Contenu |
+|---|---|---|
+| `scoring.predictions` | `scoring_predictions_total{decision, source, model_version}` | prédictions servies |
+| `scoring.score` | `scoring_score_bucket` | distribution des scores (pas de 5 %) |
+| `scoring.inference.duration` | `scoring_inference_duration_milliseconds_bucket` | latence d'inférence |
+| `scoring.drift.psi` | `scoring_drift_psi{feature}` | PSI de chaque variable suivie |
+| `scoring.drift.score_psi` | `scoring_drift_score_psi` | PSI du score |
+| `scoring.drift.window` | `scoring_drift_window` | taille de la fenêtre de calcul |
+| *(FastAPI natif)* | `http_server_request_duration_seconds_bucket{http_route, …}` | durée des requêtes par route |
+
+L'export n'est actif que si `OTEL_EXPORTER_OTLP_ENDPOINT` est défini (c'est le cas dans
+`docker compose`) : en local, en test et en CI, les métriques ne font rien. Les métriques HTTP
+viennent de l'instrumentation OpenTelemetry **native** de FastAPI (`FastAPI(telemetry=...)`).
+
+**Alertes** ([`observability/alerts.yml`](observability/alerts.yml)) : `DeriveForteVariable`
+(PSI > 0,25 pendant 5 min), `DeriveDuScore` et `DeriveModereeVariable`, visibles sur
+http://127.0.0.1:9090/alerts.
+
+**Dashboard** (onglet Monitoring) : nombre de variables stables / en dérive, **PSI par variable**,
+**distribution référence vs production** d'une variable au choix, et historique Prometheus :
+**PSI dans le temps** (score + 3 variables), **prédictions par minute** par décision et
+**latence p95**. Sans Prometheus (lancement sans Docker), cette dernière partie affiche un
+message et le reste du dashboard fonctionne.
+
+Démonstration complète :
+
+```bash
+docker compose up --build
+uv run python scripts/simulate_traffic.py --n 400 --delay 0.25              # trafic normal
+uv run python scripts/simulate_traffic.py --n 350 --drift 0.4 --delay 0.25  # dérive des EXT_SOURCE
+# Dashboard : http://127.0.0.1:8501 (Monitoring) · Prometheus : http://127.0.0.1:9090
 ```
 
 ## ✅ Tests
@@ -259,14 +325,18 @@ uv run python scripts/simulate_traffic.py --n 150 --drift 0.4   # scores externe
 uv run pytest
 ```
 
-54 tests :
+68 tests :
 
 - `test_preprocessing.py` : préprocessing identique au notebook, non-régression des prédictions ;
 - `test_schemas.py` : schéma Pydantic aligné sur le modèle, cas valides et invalides
   (types, bornes, variables inconnues), les 48 744 vrais clients acceptés ;
 - `test_api.py` : toutes les routes, réponses validées par les modèles Pydantic, erreurs 422,
   additivité SHAP, monitoring (une requête rejetée n'est pas journalisée) ;
-- `test_monitoring.py` : journal SQLite et PSI.
+- `test_monitoring.py` : journal SQLite et PSI du score ;
+- `test_drift.py` : classes apprises sur la référence, PSI par comptages, détection d'un décalage
+  et d'une hausse des valeurs manquantes, migration d'un ancien journal ;
+- `test_telemetry.py` : métriques OpenTelemetry lues en mémoire (`InMemoryMetricReader`),
+  export désactivé sans Collector.
 
 ## 🐳 Docker
 
@@ -282,13 +352,16 @@ Tout lancer (après `scripts/export_model.py`, pour les données clients) :
 
 ```bash
 docker compose up --build
-# API -> http://127.0.0.1:8000/docs · Dashboard -> http://127.0.0.1:8501
+# API -> http://127.0.0.1:8000/docs · Dashboard -> http://127.0.0.1:8501 · Prometheus -> http://127.0.0.1:9090
 ```
+
+`docker compose` démarre aussi l'**OpenTelemetry Collector** et **Prometheus** (configurations
+dans [`observability/`](observability/)).
 
 Les fichiers `artifacts/*.parquet` ne sont pas dans l'image : `docker compose` les monte en
 lecture seule, et le journal des prédictions est conservé dans un volume. Sans ces fichiers,
 l'API démarre quand même (`POST /predict` fonctionne, les routes `/clients` renvoient 503).
-Ports modifiables : `API_PORT=8001 DASHBOARD_PORT=8502 docker compose up`.
+Ports modifiables : `API_PORT=8001 DASHBOARD_PORT=8502 PROMETHEUS_PORT=9091 docker compose up`.
 
 Image de l'API seule, puis test de fumée (santé, prédiction, rejet 422) :
 
@@ -324,6 +397,8 @@ tags `latest` et `sha-<commit>`), sans secret à configurer (`GITHUB_TOKEN`).
 │   ├── preprocessing.py                      #   préprocessing identique au notebook
 │   ├── model.py                              #   chargement du modèle, prédiction, SHAP
 │   ├── monitoring.py                         #   journal SQLite des prédictions + PSI
+│   ├── drift.py                              #   dérive des variables d'entrée (PSI par variable)
+│   ├── telemetry.py                          #   métriques OpenTelemetry
 │   ├── schemas.py                            #   schémas Pydantic (entrées générées depuis metadata.json)
 │   └── config.py                             #   chemins configurables par variables d'environnement
 ├── dashboard/
@@ -337,7 +412,8 @@ tags `latest` et `sha-<commit>`), sans secret à configurer (`GITHUB_TOKEN`).
 ├── artifacts/*.parquet                       # clients + référence (générés, non versionnés)
 ├── tests/                                    # pytest (+ fixtures)
 ├── Dockerfile · .dockerignore                # image de l'API
-├── docker-compose.yml                        # API + dashboard
+├── docker-compose.yml                        # API + dashboard + Collector + Prometheus
+├── observability/                            # config OpenTelemetry Collector, Prometheus, alertes
 ├── .github/workflows/ci-cd.yml               # CI/CD GitHub Actions
 ├── input/                                    # données Kaggle (non versionnées)
 ├── *.csv                                     # fichiers de soumission générés
@@ -387,9 +463,11 @@ l'API et le dashboard (voir plus haut).
 - [x] API de prédiction FastAPI (score, décision, explication SHAP)
 - [x] Dashboard Streamlit (client, comparaison, simulation, monitoring)
 - [x] Monitoring : journal des prédictions, latence, dérive du score (PSI)
+- [x] Dérive des variables d'entrée (PSI par variable) et alertes Prometheus
+- [x] Observabilité OpenTelemetry (Collector → Prometheus) et historique dans le dashboard
 - [x] Validation des entrées et des réponses avec Pydantic
 - [x] Conteneurisation (Docker, docker compose) et CI/CD (GitHub Actions → GHCR)
-- [ ] Dérive des variables d'entrée (ex. Evidently) et alertes
+- [ ] Notification des alertes (Alertmanager → e-mail / Slack) et traces (Jaeger / Tempo)
 
 ## 👤 Auteur
 

@@ -1,0 +1,29 @@
+# Alertes visibles dans Prometheus (http://127.0.0.1:9090/alerts).
+# Seuils usuels du PSI : < 0.1 stable · 0.1 à 0.25 dérive modérée · > 0.25 dérive forte.
+groups:
+  - name: derive-modele
+    rules:
+      - alert: DeriveForteVariable
+        expr: scoring_drift_psi > 0.25
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Dérive forte de {{ $labels.feature }}"
+          description: "PSI = {{ $value | printf \"%.2f\" }} entre la référence d'entraînement et les dernières prédictions."
+      - alert: DeriveDuScore
+        expr: scoring_drift_score_psi > 0.25
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "La distribution des scores a dérivé"
+          description: "PSI du score = {{ $value | printf \"%.2f\" }} : vérifier les données d'entrée et envisager un réentraînement."
+      - alert: DeriveModereeVariable
+        expr: scoring_drift_psi > 0.1 and scoring_drift_psi <= 0.25
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Dérive modérée de {{ $labels.feature }}"
+          description: "PSI = {{ $value | printf \"%.2f\" }}."

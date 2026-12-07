@@ -20,13 +20,16 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
 from api.config import get_settings
+from api.drift import DRIFT_TOP_FEATURES, DRIFT_WINDOW, DriftMonitor
 from api.model import ScoringModel
-from api.monitoring import PredictionLogger
+from api.monitoring import PSI_MIN_PREDICTIONS, PredictionLogger
 from api.preprocessing import ID_COL, TARGET_COL
 from api.schemas import (
     ClientListResponse,
     ClientResponse,
     Contribution,
+    DriftDistributionResponse,
+    DriftResponse,
     ExplanationResponse,
     HealthResponse,
     ModelInfoResponse,
@@ -36,6 +39,10 @@ from api.schemas import (
     PredictRequest,
     RawValue,
 )
+from api.telemetry import ScoringTelemetry, build_meter_provider
+
+# Métriques OpenTelemetry : exportées seulement si OTEL_EXPORTER_OTLP_ENDPOINT est défini.
+telemetry = ScoringTelemetry(build_meter_provider())
 
 
 def _read_parquet(path: Path) -> pd.DataFrame | None:
@@ -48,9 +55,18 @@ async def lifespan(app: FastAPI):
     app.state.model = ScoringModel(settings.model_dir)
     clients = _read_parquet(settings.clients_path)
     app.state.clients = clients.set_index(ID_COL) if clients is not None else None
-    app.state.reference = _read_parquet(settings.reference_path)
+    reference = _read_parquet(settings.reference_path)
+    app.state.reference = reference
     app.state.logger = PredictionLogger(settings.predictions_db)
+    # Dérive : les variables les plus importantes du modèle sont journalisées et suivies.
+    app.state.monitored_features = list(app.state.model.global_importance().index[:DRIFT_TOP_FEATURES])
+    app.state.drift = (
+        DriftMonitor(reference, app.state.monitored_features, app.state.logger) if reference is not None else None
+    )
+    app.state.telemetry = telemetry
+    telemetry.attach(app.state.drift)
     yield
+    telemetry.attach(None)
 
 
 app = FastAPI(
@@ -60,8 +76,16 @@ app = FastAPI(
         "CatBoost « champion » du Model Registry MLflow, applique le seuil métier "
         "(coût FN = 10 × coût FP) et explique la décision (valeurs SHAP)."
     ),
-    version="1.1.0",
+    version="1.2.0",
     lifespan=lifespan,
+    # Instrumentation OpenTelemetry native de FastAPI : métriques HTTP par route (sans traces).
+    telemetry={
+        "meter_provider": telemetry.provider,
+        "tracing": False,
+        "operation_spans": False,
+        "logs": False,
+        "exclude": lambda scope: scope.get("path") == "/health",  # appelée par le healthcheck Docker
+    },
 )
 
 
@@ -139,6 +163,8 @@ def _score_and_log(
     latency_ms = (time.perf_counter() - start) * 1000
     refused = model.is_refused(score)
     n_missing = int(frame.reindex(columns=model.schema.raw_columns).iloc[0].isna().sum())
+    # Seules les variables suivies pour la dérive sont conservées (minimisation des données).
+    monitored = frame.reindex(columns=request.app.state.monitored_features).iloc[0]
 
     request.app.state.logger.log(
         client_id=client_id,
@@ -149,6 +175,10 @@ def _score_and_log(
         model_version=model.version,
         latency_ms=latency_ms,
         n_missing=n_missing,
+        features={name: _to_json_value(value) for name, value in monitored.items()},
+    )
+    request.app.state.telemetry.record_prediction(
+        score=score, refused=refused, latency_ms=latency_ms, model_version=model.version, source=source
     )
     return PredictionResponse(
         client_id=client_id,
@@ -322,6 +352,33 @@ def monitoring_summary(request: Request) -> MonitoringSummary:
     reference: pd.DataFrame | None = request.app.state.reference
     ref_scores = reference["SCORE"].to_numpy() if reference is not None else None
     return MonitoringSummary(**request.app.state.logger.summary(ref_scores))
+
+
+def _drift(request: Request) -> DriftMonitor:
+    drift: DriftMonitor | None = request.app.state.drift
+    if drift is None:
+        raise HTTPException(503, "Référence absente : lancer scripts/export_model.py")
+    return drift
+
+
+@app.get("/monitoring/drift", response_model=DriftResponse, tags=["Monitoring"])
+def monitoring_drift(
+    request: Request, window: int = Query(DRIFT_WINDOW, ge=PSI_MIN_PREDICTIONS, le=10_000)
+) -> DriftResponse:
+    """Dérive des variables d'entrée suivies et du score (PSI) sur les `window` dernières prédictions."""
+    report = _drift(request).report(window)
+    return DriftResponse.model_validate(report, from_attributes=True)
+
+
+@app.get("/monitoring/drift/{feature}", response_model=DriftDistributionResponse, tags=["Monitoring"])
+def monitoring_drift_feature(
+    request: Request, feature: str, window: int = Query(DRIFT_WINDOW, ge=PSI_MIN_PREDICTIONS, le=10_000)
+) -> DriftDistributionResponse:
+    """Répartition d'une variable suivie par classe : référence d'entraînement vs production."""
+    drift = _drift(request)
+    if feature not in drift.features:
+        raise HTTPException(404, f"Variable non suivie : {feature} (suivies : {', '.join(drift.features)})")
+    return DriftDistributionResponse(**drift.distribution(feature, window))
 
 
 @app.get("/monitoring/predictions", tags=["Monitoring"])

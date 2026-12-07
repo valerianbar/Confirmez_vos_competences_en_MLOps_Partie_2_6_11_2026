@@ -1,10 +1,13 @@
-# API + dashboard en local :  docker compose up --build
-#   API       -> http://127.0.0.1:8000/docs   (port modifiable : API_PORT=8001 docker compose up)
-#   Dashboard -> http://127.0.0.1:8501
+# API + dashboard + observabilité en local :  docker compose up --build
+#   API        -> http://127.0.0.1:8000/docs   (port modifiable : API_PORT=8001 docker compose up)
+#   Dashboard  -> http://127.0.0.1:8501
+#   Prometheus -> http://127.0.0.1:9090        (métriques OpenTelemetry, alertes de dérive)
 #
 # Les données clients (artifacts/*.parquet, générées par scripts/export_model.py) ne sont
 # pas dans l'image : elles sont montées en lecture seule depuis ./artifacts. Sans elles,
 # l'API démarre quand même (POST /predict fonctionne, les routes /clients renvoient 503).
+#
+# Chaîne des métriques : API --OTLP--> otel-collector --scrape--> prometheus <--PromQL-- dashboard
 services:
   api:
     build: .
@@ -14,9 +17,14 @@ services:
     environment:
       CLIENTS_PATH: /data/clients.parquet
       REFERENCE_PATH: /data/reference.parquet
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://otel-collector:4318
+      OTEL_SERVICE_NAME: scoring-api
+      OTEL_METRIC_EXPORT_INTERVAL: "15000" # ms
     volumes:
       - ./artifacts:/data:ro
       - predictions:/app/logs
+    depends_on:
+      - otel-collector
 
   dashboard:
     build:
@@ -27,9 +35,29 @@ services:
       - "${DASHBOARD_PORT:-8501}:8501"
     environment:
       API_URL: http://api:8000
+      PROMETHEUS_URL: http://prometheus:9090
+      PROMETHEUS_PUBLIC_URL: http://127.0.0.1:${PROMETHEUS_PORT:-9090} # lien affiché dans le dashboard
     depends_on:
       api:
         condition: service_healthy
 
+  otel-collector:
+    image: otel/opentelemetry-collector-contrib:0.166.0
+    command: ["--config=/etc/otelcol/config.yaml"]
+    volumes:
+      - ./observability/otel-collector.yaml:/etc/otelcol/config.yaml:ro
+
+  prometheus:
+    image: prom/prometheus:v3.16.0
+    ports:
+      - "${PROMETHEUS_PORT:-9090}:9090"
+    volumes:
+      - ./observability/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./observability/alerts.yml:/etc/prometheus/alerts.yml:ro
+      - prometheus:/prometheus
+    depends_on:
+      - otel-collector
+
 volumes:
   predictions:
+  prometheus:

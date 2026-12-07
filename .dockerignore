@@ -28,3 +28,6 @@ artifacts/*.parquet
 tests/
 scripts/
 main.py
+
+# Configuration du Collector et de Prometheus (montée par docker compose)
+observability/

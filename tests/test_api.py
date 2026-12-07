@@ -8,6 +8,8 @@ from api.schemas import (
     EXAMPLE_FEATURES,
     ClientListResponse,
     ClientResponse,
+    DriftDistributionResponse,
+    DriftResponse,
     ExplanationResponse,
     HealthResponse,
     ModelInfoResponse,
@@ -151,3 +153,34 @@ def test_monitoring(api):
     assert logs[1]["client_id"] == CLIENT_ID
 
     assert api.delete("/monitoring/predictions").json() == {"deleted": 2}
+
+
+def test_derive_des_variables(api):
+    body = DriftResponse.model_validate(api.get("/monitoring/drift").json())
+    assert body.n_current == 0 and len(body.features) == 20
+    assert all(f.psi is None and f.status == "insuffisant" for f in body.features)
+
+    ids = ClientListResponse.model_validate(api.get("/clients").json()).ids
+    for _ in range(5):  # 5 x 20 clients = 100 prédictions, le minimum pour calculer le PSI
+        for client_id in ids:
+            api.get(f"/clients/{client_id}/predict")
+    body = DriftResponse.model_validate(api.get("/monitoring/drift").json())
+    assert body.n_current == 100
+    assert all(f.psi is not None for f in body.features) and body.score_psi is not None
+    psis = [f.psi for f in body.features]
+    assert psis == sorted(psis, reverse=True)
+
+    feature = body.features[0].feature
+    dist = DriftDistributionResponse.model_validate(api.get(f"/monitoring/drift/{feature}").json())
+    assert len(dist.labels) == len(dist.reference) == len(dist.current)
+    assert dist.psi == pytest.approx(body.features[0].psi)
+
+    assert api.get("/monitoring/drift/FOO").status_code == 404  # variable non suivie
+    assert api.get("/monitoring/drift", params={"window": 10}).status_code == 422  # fenêtre < 100
+
+
+def test_journal_limite_aux_variables_suivies(api):
+    api.post("/predict", json={"features": EXAMPLE_FEATURES})
+    _, features = api.app.state.logger.read_window(10)
+    assert list(features.columns) == api.app.state.monitored_features  # 20 variables sur 120
+    assert "SK_ID_CURR" not in features.columns

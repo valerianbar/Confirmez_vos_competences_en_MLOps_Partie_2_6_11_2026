@@ -45,3 +45,32 @@ def api(monkeypatch, tmp_path, data_files):
     monkeypatch.setenv("PREDICTIONS_DB", str(tmp_path / "predictions.db"))
     with TestClient(app) as test_client:
         yield test_client
+
+
+@pytest.fixture
+def drift_reference() -> pd.DataFrame:
+    """Référence synthétique : une variable continue, une catégorielle et le score."""
+    rng = np.random.default_rng(0)
+    n = 5_000
+    return pd.DataFrame(
+        {
+            "x": rng.normal(size=n),
+            "c": rng.choice(["a", "b"], n, p=[0.7, 0.3]),
+            "SCORE": rng.beta(2, 5, n),
+        }
+    )
+
+
+@pytest.fixture
+def log_predictions():
+    """Journalise des prédictions synthétiques (variables x et c) dans un PredictionLogger."""
+
+    def _log(logger, x, c, scores) -> None:
+        for xi, ci, score in zip(x, c, scores):
+            logger.log(
+                client_id=None, source="test", score=float(score), threshold=0.5, refused=bool(score >= 0.5),
+                model_version="test", latency_ms=1.0, n_missing=0,
+                features={"x": None if xi is None else float(xi), "c": ci},
+            )
+
+    return _log

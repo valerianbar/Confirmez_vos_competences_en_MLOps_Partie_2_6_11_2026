@@ -7,8 +7,10 @@ requires-python = ">=3.13"
 # Dépendances de l'API uniquement : c'est tout ce qu'installe l'image Docker de l'API.
 dependencies = [
     "catboost>=1.2.10",
-    "fastapi>=0.115",
+    "fastapi>=0.162",  # télémétrie OpenTelemetry native (FastAPI(telemetry=...))
     "numpy>=2.5.3",
+    "opentelemetry-exporter-otlp-proto-http>=1.45",
+    "opentelemetry-sdk>=1.45",
     "pandas>=3.0.5",
     "pyarrow>=17",
     "pydantic>=2.9",
@@ -50,4 +52,6 @@ pythonpath = ["."]
 filterwarnings = [
     # starlette recommande httpx2 pour son TestClient ; httpx reste fonctionnel
     "ignore:Using .httpx. with .starlette.testclient. is deprecated",
+    # import interne à FastAPI (télémétrie native), déprécié depuis opentelemetry 1.46
+    "ignore:The opentelemetry._logs module is deprecated:DeprecationWarning",
 ]

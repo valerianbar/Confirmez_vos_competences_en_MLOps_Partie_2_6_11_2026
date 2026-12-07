@@ -198,3 +198,32 @@ class MonitoringSummary(BaseModel):
     by_source: dict[str, int]
     by_model_version: dict[str, int]
     score_histogram: dict[str, list[float] | None]
+
+
+class FeatureDriftResponse(BaseModel):
+    feature: str
+    kind: Literal["numeric", "categorical"]
+    psi: float | None = Field(description="None tant que la fenêtre compte moins de 100 prédictions")
+    status: str
+    missing_reference: float = Field(description="Part de valeurs manquantes dans la référence")
+    missing_current: float | None = Field(description="Part de valeurs manquantes dans la fenêtre récente")
+
+
+class DriftResponse(BaseModel):
+    window: int
+    n_current: int = Field(description="Prédictions de la fenêtre (avec variables journalisées)")
+    computed_at: str
+    score_psi: float | None
+    score_status: str
+    features: list[FeatureDriftResponse] = Field(description="Triées par PSI décroissant")
+
+
+class DriftDistributionResponse(BaseModel):
+    feature: str
+    kind: Literal["numeric", "categorical"]
+    labels: list[str] = Field(description="Classes : déciles de la référence ou modalités, puis « manquant »")
+    reference: list[float]
+    current: list[float] | None
+    n_current: int
+    psi: float | None
+    status: str

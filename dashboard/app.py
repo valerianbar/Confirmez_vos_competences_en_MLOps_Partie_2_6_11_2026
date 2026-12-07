@@ -9,6 +9,7 @@ Lancer le dashboard :  uv run streamlit run dashboard/app.py
 from __future__ import annotations
 
 import os
+import time
 from datetime import datetime
 
 import pandas as pd
@@ -19,6 +20,11 @@ import streamlit as st
 # 127.0.0.1 plutôt que localhost : sur macOS, localhost peut d'abord résoudre en IPv6 (::1)
 # et tomber sur un autre service du même port (ex. un conteneur Docker), pas sur uvicorn.
 API_URL = os.getenv("API_URL", "http://127.0.0.1:8000").rstrip("/")
+# Prometheus (alimenté par OpenTelemetry) : historique des métriques, facultatif.
+PROMETHEUS_URL = os.getenv("PROMETHEUS_URL", "http://127.0.0.1:9090").rstrip("/")
+# Adresse de Prometheus vue du navigateur (dans docker compose, PROMETHEUS_URL est un nom interne).
+PROMETHEUS_PUBLIC_URL = os.getenv("PROMETHEUS_PUBLIC_URL", PROMETHEUS_URL).rstrip("/")
+PSI_MIN_PREDICTIONS = 100
 DAYS_EMPLOYED_ANOMALY = 365243
 LOCAL_TZ = datetime.now().astimezone().tzinfo
 
@@ -28,7 +34,12 @@ st.set_page_config(page_title="Scoring crédit", page_icon="💳", layout="wide"
 # Palette de référence (skill dataviz), validée en clair et en sombre.
 _LIGHT = {"s1": "#2a78d6", "s2": "#eb6834", "up": "#e34948", "down": "#2a78d6", "muted": "#898781"}
 _DARK = {"s1": "#3987e5", "s2": "#d95926", "up": "#e66767", "down": "#3987e5", "muted": "#898781"}
-GOOD, CRITICAL = "#0ca30c", "#d03b3b"  # couleurs de statut (toujours avec icône + libellé)
+GOOD, WARNING, CRITICAL = "#0ca30c", "#fbb315", "#d03b3b"  # statuts (toujours avec icône + libellé)
+STATUS_COLOR = {"stable": GOOD, "dérive modérée": WARNING, "dérive forte": CRITICAL, "insuffisant": "#898781"}
+STATUS_ICON = {"stable": "✅", "dérive modérée": "⚠️", "dérive forte": "🚨", "insuffisant": "ℹ️"}
+# (seuil, libellé, position du libellé) : de part et d'autre des lignes, pour qu'ils ne se
+# chevauchent pas quand les deux seuils sont proches à l'écran.
+PSI_THRESHOLDS = ((0.1, "0,1 · modérée", "bottom left"), (0.25, "0,25 · forte", "top left"))
 
 
 def palette() -> dict[str, str]:
@@ -195,6 +206,44 @@ def api_get(path: str, **params) -> dict | list:
 
 def api_post(path: str, payload: dict, **params) -> dict:
     return _call("POST", path, json=payload, params=params or None)
+
+
+class PrometheusError(RuntimeError):
+    pass
+
+
+@st.cache_data(ttl=15, show_spinner=False)
+def prom_range(query: str, minutes: int) -> pd.DataFrame:
+    """Série temporelle PromQL sur les `minutes` dernières minutes (colonnes : time, labels, value)."""
+    end = time.time()
+    step = max(15, minutes * 60 // 240)  # au plus ~240 points par série
+    try:
+        response = requests.get(
+            f"{PROMETHEUS_URL}/api/v1/query_range",
+            params={"query": query, "start": end - minutes * 60, "end": end, "step": step},
+            timeout=5,
+        )
+        response.raise_for_status()
+    except requests.RequestException as exc:
+        raise PrometheusError(f"Prometheus injoignable sur {PROMETHEUS_URL}") from exc
+    rows = [
+        {"time": pd.Timestamp(float(t), unit="s", tz="UTC").tz_convert(LOCAL_TZ), **serie["metric"], "value": float(v)}
+        for serie in response.json()["data"]["result"]
+        for t, v in serie["values"]
+    ]
+    return pd.DataFrame(rows) if rows else pd.DataFrame(columns=["time", "value"])
+
+
+def add_psi_thresholds(fig: go.Figure, axis: str = "y") -> None:
+    """Seuils usuels du PSI en lignes pointillées (libellées sur les courbes ; sur les barres
+    horizontales, le texte masquerait la première barre : la légende est dans une note)."""
+    for value, text, position in PSI_THRESHOLDS:
+        line = dict(color=C["muted"], width=1, dash="dash")
+        if axis == "y":
+            fig.add_hline(y=value, line=line, annotation_text=text, annotation_position=position,
+                          annotation_font_color=C["muted"])
+        else:
+            fig.add_vline(x=value, line=line)
 
 
 @st.cache_data(ttl=300, show_spinner=False)
@@ -481,7 +530,7 @@ with tab_monitoring:
         st.info("Aucune prédiction journalisée pour l'instant. Pour générer du trafic :")
         st.code("uv run python scripts/simulate_traffic.py --n 300", language="bash")
     else:
-        status_icon = {"stable": "✅", "dérive modérée": "⚠️", "dérive forte": "🚨", "insuffisant": "ℹ️"}
+        status_icon = STATUS_ICON
         k1, k2, k3, k4, k5 = st.columns(5)
         k1.metric("Prédictions servies", fmt_number(summary["n_predictions"]))
         k2.metric("Taux de refus", pct(summary["refusal_rate"]))
@@ -542,6 +591,164 @@ with tab_monitoring:
             fig.update_layout(yaxis_title="ms", showlegend=False)
             chart(fig)
 
+        # ------------------------------------------------------------ dérive des variables d'entrée
+        st.divider()
+        st.markdown("#### Dérive des variables d'entrée")
+        try:
+            drift = api_get("/monitoring/drift")
+        except ApiError as exc:
+            st.warning(str(exc), title="Dérive indisponible")
+            drift = None
+
+        if drift is not None and drift["n_current"] < PSI_MIN_PREDICTIONS:
+            st.info(
+                f"{drift['n_current']} prédiction(s) avec variables journalisées : le PSI est calculé à partir "
+                f"de {PSI_MIN_PREDICTIONS}. Les prédictions antérieures au suivi des variables ne comptent pas.",
+                title="Fenêtre encore insuffisante",
+            )
+        elif drift is not None:
+            features = pd.DataFrame(drift["features"])
+            counts = features["status"].value_counts()
+            d1, d2, d3, d4 = st.columns(4)
+            d1.metric("Variables suivies", len(features))
+            d2.metric(f"{STATUS_ICON['stable']} Stables", int(counts.get("stable", 0)))
+            d3.metric(f"{STATUS_ICON['dérive modérée']} Dérive modérée", int(counts.get("dérive modérée", 0)))
+            d4.metric(f"{STATUS_ICON['dérive forte']} Dérive forte", int(counts.get("dérive forte", 0)))
+            st.caption(
+                f"PSI de chaque variable entre la référence d'entraînement et les {drift['n_current']} dernières "
+                "prédictions. Variables suivies : les 20 plus importantes du modèle. Les valeurs manquantes "
+                "comptent comme une classe : leur hausse est aussi une dérive. Sous ~500 prédictions, le bruit "
+                "d'échantillonnage peut à lui seul atteindre 0,1."
+            )
+
+            col_psi, col_dist = st.columns(2)
+            with col_psi:
+                st.markdown("##### PSI par variable")
+                st.caption("Pointillés : seuils 0,1 (dérive modérée) et 0,25 (dérive forte).")
+                ordered = features.sort_values("psi", ascending=True)  # la plus forte dérive en haut
+                names = [f"{STATUS_ICON[status]} {label(f)}" for f, status in zip(ordered.feature, ordered.status)]
+                missing = [
+                    f"manquants : {pct(r)} réf. → {pct(c)} prod."
+                    for r, c in zip(ordered.missing_reference, ordered.missing_current)
+                ]
+                fig = go.Figure(go.Bar(
+                    x=ordered.psi, y=names, orientation="h",
+                    marker_color=[STATUS_COLOR[x] for x in ordered.status],
+                    customdata=list(zip(ordered.status, missing)),
+                    hovertemplate="%{y}<br>PSI %{x:.3f} · %{customdata[0]}<br>%{customdata[1]}<extra></extra>",
+                ))
+                add_psi_thresholds(fig, axis="x")
+                fig.update_layout(xaxis=dict(title="PSI", rangemode="tozero"), bargap=0.25, showlegend=False)
+                chart(fig, height=24 * len(ordered) + 110)
+
+            with col_dist:
+                st.markdown("##### Distribution : référence vs production")
+                most_drifting = features.sort_values("psi", ascending=False).feature.iloc[0]
+                st.session_state.setdefault("drift_feature", most_drifting)
+                feature = st.selectbox(
+                    "Variable", sorted(features.feature, key=label), format_func=label, key="drift_feature"
+                )
+                dist = api_get(f"/monitoring/drift/{feature}")
+                fig = go.Figure()
+                fig.add_bar(x=dist["labels"], y=dist["reference"], name="Référence (entraînement)",
+                            marker_color=C["muted"],
+                            hovertemplate="%{x}<br>%{y:.1%} des clients<extra>Référence</extra>")
+                fig.add_bar(x=dist["labels"], y=dist["current"], name="Production (API)", marker_color=C["s1"],
+                            hovertemplate="%{x}<br>%{y:.1%} des prédictions<extra>Production</extra>")
+                fig.update_layout(barmode="group", bargap=0.2, yaxis=dict(title="Part", tickformat=".0%"),
+                                  xaxis=dict(title="Déciles de la référence" if dist["kind"] == "numeric"
+                                             else "Modalités", type="category"))
+                chart(fig, height=24 * len(features) + 20)
+                psi = dist["psi"]
+                st.caption(
+                    f"{STATUS_ICON[dist['status']]} PSI = {'—' if psi is None else f'{psi:.3f}'} "
+                    f"({dist['status']}) sur {dist['n_current']} prédictions."
+                )
+
+        # ------------------------------------------------------------ historique Prometheus
+        st.divider()
+        st.markdown("#### Historique des métriques (OpenTelemetry → Prometheus)")
+        minutes = st.segmented_control(
+            "Période", [15, 60, 360, 1440], default=60, required=True, key="prom_minutes",
+            format_func=lambda m: f"{m} min" if m < 60 else f"{m // 60} h",
+        )
+        try:
+            score_psi = prom_range("max(scoring_drift_score_psi)", minutes)
+        except PrometheusError as exc:
+            st.info(
+                f"{exc}. L'historique est alimenté par les métriques OpenTelemetry de l'API, via "
+                "l'OpenTelemetry Collector et Prometheus. Pour lancer toute la chaîne : "
+                "`docker compose up --build`, puis ouvrir le dashboard sur http://127.0.0.1:8501.",
+                title="Historique indisponible",
+            )
+        else:
+            if drift is not None and drift["n_current"] >= PSI_MIN_PREDICTIONS:
+                top = pd.DataFrame(drift["features"]).sort_values("psi", ascending=False).feature
+                st.session_state.setdefault("prom_features", list(top.head(3)))
+                options = sorted(top, key=label)
+            else:
+                st.session_state.setdefault("prom_features", [])
+                options = st.session_state["prom_features"]
+            selected = st.multiselect("Variables", options, format_func=label, key="prom_features",
+                                      max_selections=3, placeholder="Choisir jusqu'à 3 variables")
+            feature_psi = (
+                prom_range(f'max by (feature) (scoring_drift_psi{{feature=~"{"|".join(selected)}"}})', minutes)
+                if selected else pd.DataFrame(columns=["time", "feature", "value"])
+            )
+
+            panels = [("Score (probabilité de défaut)", score_psi)] + [
+                (label(f), feature_psi[feature_psi["feature"] == f] if "feature" in feature_psi else feature_psi)
+                for f in selected
+            ]
+            st.caption(
+                "PSI dans le temps, calculé par l'API sur la fenêtre des dernières prédictions et exporté "
+                "toutes les 15 s (un graphe par variable)."
+            )
+            for row in range(0, len(panels), 2):
+                for column, (title, data) in zip(st.columns(2), panels[row:row + 2]):
+                    with column:
+                        st.markdown(f"##### {title}")
+                        if data.empty:
+                            st.caption("Pas encore de point sur cette période (au moins 100 prédictions).")
+                            continue
+                        fig = go.Figure(go.Scatter(
+                            x=data.time, y=data.value, mode="lines", line=dict(color=C["s1"], width=2),
+                            hovertemplate="%{x|%d/%m %H:%M:%S}<br>PSI %{y:.3f}<extra></extra>",
+                        ))
+                        add_psi_thresholds(fig)
+                        fig.update_layout(showlegend=False,
+                                          yaxis=dict(title="PSI", range=[0, max(0.3, 1.1 * data.value.max())]))
+                        chart(fig, height=260)
+
+            col_rate, col_latency = st.columns(2)
+            with col_rate:
+                st.markdown("##### Prédictions par minute")
+                rate = prom_range("sum by (decision) (rate(scoring_predictions_total[2m])) * 60", minutes)
+                fig = go.Figure()
+                for decision, color, icon in [("accordé", GOOD, "✅"), ("refusé", CRITICAL, "⛔")]:
+                    part = rate[rate["decision"] == decision] if "decision" in rate else rate.iloc[0:0]
+                    fig.add_scatter(x=part.time, y=part.value, mode="lines", name=f"{icon} {decision.capitalize()}",
+                                    line=dict(color=color, width=2),
+                                    hovertemplate="%{x|%H:%M:%S}<br>%{y:.1f} / min<extra></extra>")
+                fig.update_layout(yaxis=dict(title="prédictions / min", rangemode="tozero"))
+                chart(fig, height=280)
+            with col_latency:
+                st.markdown("##### Latence d'inférence p95")
+                p95 = prom_range(
+                    "histogram_quantile(0.95, sum by (le) (rate(scoring_inference_duration_milliseconds_bucket[5m])))",
+                    minutes,
+                )
+                fig = go.Figure(go.Scatter(x=p95.time, y=p95.value, mode="lines",
+                                           line=dict(color=C["s1"], width=2),
+                                           hovertemplate="%{x|%H:%M:%S}<br>%{y:.1f} ms<extra></extra>"))
+                fig.update_layout(showlegend=False, yaxis=dict(title="ms", rangemode="tozero"))
+                chart(fig, height=280)
+            st.caption(
+                f"Source : Prometheus ({PROMETHEUS_PUBLIC_URL}) · alertes de dérive (PSI > 0,25 pendant "
+                f"5 min) sur {PROMETHEUS_PUBLIC_URL}/alerts."
+            )
+
+        st.divider()
         st.markdown("#### Dernières prédictions")
         st.dataframe(
             logs[["timestamp", "client_id", "source", "score", "décision", "latency_ms", "n_missing", "model_version"]],
