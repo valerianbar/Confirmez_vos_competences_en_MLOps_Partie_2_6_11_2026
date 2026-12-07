@@ -1,12 +1,81 @@
-"""Schémas Pydantic des requêtes et réponses de l'API."""
+"""Schémas Pydantic des requêtes et réponses de l'API.
+
+Le schéma d'une demande de crédit (``CreditApplication``) est construit à partir du
+``metadata.json`` du modèle exporté : il contient exactement les variables brutes que
+le modèle sait utiliser, avec leur type et des bornes de validité vérifiées sur les
+données d'entraînement et de test.
+"""
 
 from __future__ import annotations
 
-from typing import Literal
+import json
+import re
+from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field, create_model, field_validator
+
+from api.config import get_settings
+from api.model import METADATA_FILE
+from api.preprocessing import DAYS_EMPLOYED_ANOMALY, ID_COL, FeatureSchema
 
 RawValue = float | str | None
+
+MAX_AGE_DAYS = 36_500  # 100 ans
+
+
+def numeric_bounds(name: str) -> dict[str, float]:
+    """Bornes de validité d'une variable numérique brute (vérifiées sur train + test)."""
+    if name.startswith("EXT_SOURCE_") or name == "REGION_POPULATION_RELATIVE":
+        return {"ge": 0, "le": 1}
+    if (
+        name.startswith("FLAG_")
+        or re.fullmatch(r"(REG|LIVE)_\w+_NOT_\w+", name)
+        or re.search(r"_(AVG|MODE|MEDI)$", name)  # caractéristiques du logement normalisées
+    ):
+        return {"ge": 0, "le": 1}
+    if name.startswith(("AMT_", "CNT_")) or name.endswith("_SOCIAL_CIRCLE") or name == "OWN_CAR_AGE":
+        return {"ge": 0}
+    if name == "DAYS_BIRTH":
+        return {"ge": -MAX_AGE_DAYS, "le": 0}
+    if name.startswith("DAYS_") and name != "DAYS_EMPLOYED":
+        return {"le": 0}  # jours écoulés avant la demande : négatifs
+    if name == "HOUR_APPR_PROCESS_START":
+        return {"ge": 0, "le": 23}
+    return {}
+
+
+class _CreditApplicationBase(BaseModel):
+    # strict : pas de conversion implicite ("123" n'est pas un nombre, 1 n'est pas une modalité)
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    @field_validator("DAYS_EMPLOYED", check_fields=False)
+    @classmethod
+    def _days_employed(cls, value: float | None) -> float | None:
+        if value is not None and value > 0 and value != DAYS_EMPLOYED_ANOMALY:
+            raise ValueError(
+                f"doit être <= 0 (jours avant la demande) ou {DAYS_EMPLOYED_ANOMALY} "
+                "(valeur « sans emploi » des données Home Credit)"
+            )
+        return value
+
+
+def build_application_model(schema: FeatureSchema) -> type[BaseModel]:
+    """Modèle Pydantic d'une demande brute : toutes les variables sont facultatives."""
+    fields: dict[str, Any] = {
+        ID_COL: (int | None, Field(None, ge=0, description="Identifiant du client (ignoré par le modèle)")),
+    }
+    for name in schema.numeric_columns:
+        number = Annotated[float, Field(allow_inf_nan=False, **numeric_bounds(name))]
+        fields[name] = (number | None, None)
+    for name, values in schema.categories.items():
+        fields[name] = (str | None, Field(None, description="Modalités connues : " + " | ".join(values)))
+    return create_model("CreditApplication", __base__=_CreditApplicationBase, **fields)
+
+
+FEATURE_SCHEMA = FeatureSchema.from_metadata(
+    json.loads((get_settings().model_dir / METADATA_FILE).read_text())
+)
+CreditApplication = build_application_model(FEATURE_SCHEMA)
 
 # Variables principales du client 100001 (application_test.csv), pour la doc Swagger
 EXAMPLE_FEATURES: dict[str, RawValue] = {
@@ -34,11 +103,14 @@ class PredictRequest(BaseModel):
     """Demande de crédit brute : colonnes de ``application_test.csv``.
 
     Toutes les variables sont facultatives : une variable absente ou ``null`` est
-    traitée comme manquante, comme à l'entraînement.
+    traitée comme manquante, comme à l'entraînement. Une variable inconnue, un type
+    incorrect ou une valeur hors bornes renvoie une erreur 422.
     """
 
-    client_id: int | None = Field(None, description="Identifiant optionnel (SK_ID_CURR)")
-    features: dict[str, RawValue] = Field(
+    model_config = ConfigDict(extra="forbid")
+
+    client_id: int | None = Field(None, ge=0, description="Identifiant optionnel (SK_ID_CURR)")
+    features: CreditApplication = Field(  # type: ignore[valid-type]
         ..., description="Variables brutes de la demande", examples=[EXAMPLE_FEATURES]
     )
 

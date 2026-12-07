@@ -180,6 +180,11 @@ def _call(method: str, path: str, **kwargs) -> dict | list:
             detail = response.json().get("detail", response.text)
         except ValueError:
             detail = response.text
+        if isinstance(detail, list):  # erreurs de validation Pydantic (422)
+            detail = " · ".join(
+                f"{label(str(e['loc'][-1]))} : {e['msg']}" if isinstance(e, dict) and e.get("loc") else str(e)
+                for e in detail
+            )
         raise ApiError(f"{response.status_code} — {detail}")
     return response.json()
 

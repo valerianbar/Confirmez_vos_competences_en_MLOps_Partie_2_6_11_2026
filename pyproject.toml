@@ -4,31 +4,45 @@ version = "0.1.0"
 description = "Scoring crédit Home Credit : API FastAPI, dashboard Streamlit et suivi MLflow"
 readme = "README.md"
 requires-python = ">=3.13"
+# Dépendances de l'API uniquement : c'est tout ce qu'installe l'image Docker de l'API.
 dependencies = [
     "catboost>=1.2.10",
     "fastapi>=0.115",
-    "lightgbm>=4.7.0",
-    "matplotlib>=3.11.1",
-    "mlflow>=3.16.0",
     "numpy>=2.5.3",
     "pandas>=3.0.5",
-    "plotly>=5.24",
     "pyarrow>=17",
-    "requests>=2.32",
-    "scikit-learn>=1.9.0",
-    "seaborn>=0.13.2",
-    "shap>=0.52.0",
-    "streamlit>=1.40",
+    "pydantic>=2.9",
     "uvicorn[standard]>=0.30",
-    "xgboost>=3.4.1",
 ]
 
 [dependency-groups]
+# Dashboard Streamlit (image Docker du dashboard, sans le modèle)
+dashboard = [
+    "pandas>=3.0.5",
+    "plotly>=5.24",
+    "requests>=2.32",
+    "streamlit>=1.40",
+]
+# Notebook, entraînement, MLflow et export du modèle
+training = [
+    "ipykernel>=7.4.0",
+    "lightgbm>=4.7.0",
+    "matplotlib>=3.11.1",
+    "mlflow>=3.16.0",
+    "scikit-learn>=1.9.0",
+    "seaborn>=0.13.2",
+    "shap>=0.52.0",
+    "xgboost>=3.4.1",
+]
+# Tests (CI)
 dev = [
     "httpx>=0.27",
-    "ipykernel>=7.4.0",
     "pytest>=8.3",
 ]
+
+[tool.uv]
+# En local, `uv sync` installe tout ; Docker et la CI choisissent leurs groupes.
+default-groups = ["dashboard", "training", "dev"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

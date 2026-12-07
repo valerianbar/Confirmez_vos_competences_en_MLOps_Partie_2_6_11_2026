@@ -1,0 +1,30 @@
+# Seuls pyproject.toml, uv.lock, .python-version, api/, dashboard/ et artifacts/model/
+# sont utiles aux images : tout le reste est exclu du contexte de build.
+.git
+.github
+.venv
+.agents
+.claude
+.pytest_cache
+**/__pycache__
+**/*.pyc
+.ipynb_checkpoints
+.DS_Store
+.env
+.env.*
+
+# Données, tracking et sorties (volumineux ou générés)
+input/
+mlruns/
+mlartifacts/
+mlflow.db
+logs/
+catboost_info/
+artifacts/*.parquet
+*.csv
+*.ipynb
+
+# Inutiles à l'exécution
+tests/
+scripts/
+main.py

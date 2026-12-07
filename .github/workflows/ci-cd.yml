@@ -1,0 +1,165 @@
+# CI/CD du projet de scoring crédit
+#
+#  CI (chaque push et pull request) :
+#    1. tests       -> pytest : préprocessing, schémas Pydantic, routes de l'API, monitoring
+#    2. api-image   -> build de l'image Docker de l'API + test de fumée du conteneur
+#    3. dashboard-image -> build de l'image du dashboard + vérification de démarrage
+#  CD (push sur main uniquement) :
+#    les deux images sont publiées sur GitHub Container Registry (ghcr.io),
+#    taguées `latest` et `sha-<commit>`.
+name: CI/CD
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    name: Tests (pytest + Pydantic)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Installer uv
+        uses: astral-sh/setup-uv@v6
+        with:
+          version: "0.9.8"
+          enable-cache: true
+
+      - name: Installer Python 3.13 et les dépendances (API + tests)
+        run: uv sync --frozen --no-default-groups --group dev
+
+      - name: Lancer les tests
+        run: uv run --no-sync pytest -v
+
+  api-image:
+    name: Image Docker de l'API
+    needs: tests
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Nom de l'image (ghcr.io exige des minuscules)
+        run: echo "IMAGE=ghcr.io/${GITHUB_REPOSITORY,,}/api" >> "$GITHUB_ENV"
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Construire l'image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          load: true
+          tags: scoring-api:ci
+          cache-from: type=gha,scope=api
+          cache-to: type=gha,scope=api,mode=max
+
+      - name: Test de fumée du conteneur (santé, prédiction, validation 422)
+        run: |
+          docker run -d --name api -p 8000:8000 scoring-api:ci
+          bash scripts/smoke_test.sh http://127.0.0.1:8000
+
+      - name: Logs du conteneur
+        if: failure()
+        run: docker logs api
+
+      - name: Tags de l'image
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.IMAGE }}
+          tags: |
+            type=raw,value=latest,enable={{is_default_branch}}
+            type=sha
+
+      - name: Connexion à GitHub Container Registry
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Publier l'image
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha,scope=api
+
+  dashboard-image:
+    name: Image Docker du dashboard
+    needs: tests
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Nom de l'image (ghcr.io exige des minuscules)
+        run: echo "IMAGE=ghcr.io/${GITHUB_REPOSITORY,,}/dashboard" >> "$GITHUB_ENV"
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Construire l'image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: dashboard/Dockerfile
+          load: true
+          tags: scoring-dashboard:ci
+          cache-from: type=gha,scope=dashboard
+          cache-to: type=gha,scope=dashboard,mode=max
+
+      - name: Vérifier que Streamlit démarre
+        run: |
+          docker run -d --name dashboard -p 8501:8501 scoring-dashboard:ci
+          for _ in $(seq 1 30); do
+            [ "$(curl -s http://127.0.0.1:8501/_stcore/health)" = "ok" ] && echo "Streamlit OK" && exit 0
+            sleep 2
+          done
+          docker logs dashboard
+          exit 1
+
+      - name: Tags de l'image
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.IMAGE }}
+          tags: |
+            type=raw,value=latest,enable={{is_default_branch}}
+            type=sha
+
+      - name: Connexion à GitHub Container Registry
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Publier l'image
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: dashboard/Dockerfile
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha,scope=dashboard

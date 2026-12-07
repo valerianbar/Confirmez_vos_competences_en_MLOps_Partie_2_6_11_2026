@@ -14,6 +14,10 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi.encoders import jsonable_encoder
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
+from pydantic import BaseModel
 
 from api.config import get_settings
 from api.model import ScoringModel
@@ -56,9 +60,30 @@ app = FastAPI(
         "CatBoost « champion » du Model Registry MLflow, applique le seuil métier "
         "(coût FN = 10 × coût FP) et explique la décision (valeurs SHAP)."
     ),
-    version="1.0.0",
+    version="1.1.0",
     lifespan=lifespan,
 )
+
+
+def _json_safe(value):
+    """Remplace NaN / ±Infinity (non représentables en JSON strict) par leur texte."""
+    if isinstance(value, float) and not math.isfinite(value):
+        return str(value)
+    if isinstance(value, dict):
+        return {key: _json_safe(item) for key, item in value.items()}
+    if isinstance(value, list | tuple):
+        return [_json_safe(item) for item in value]
+    return value
+
+
+@app.exception_handler(RequestValidationError)
+async def validation_error_handler(request: Request, exc: RequestValidationError) -> JSONResponse:
+    """Erreur 422 standard de FastAPI, robuste aux NaN / Infinity envoyés dans le JSON.
+
+    Pydantic les rejette (`allow_inf_nan=False`), mais le gestionnaire par défaut recopie la
+    valeur reçue dans `input` et échoue à la sérialiser : le client recevait une erreur 500.
+    """
+    return JSONResponse(status_code=422, content={"detail": _json_safe(jsonable_encoder(exc.errors()))})
 
 
 # --------------------------------------------------------------------------- helpers
@@ -88,26 +113,19 @@ def _client_frame(request: Request, client_id: int) -> pd.DataFrame:
     return clients.loc[[client_id]].reset_index(drop=True)
 
 
-def _payload_frame(model: ScoringModel, features: dict[str, RawValue]) -> tuple[pd.DataFrame, list[str]]:
-    """Valide une demande brute et la convertit en DataFrame d'une ligne."""
-    schema = model.schema
-    numeric, categorical = set(schema.numeric_columns), set(schema.categorical_columns)
-    errors = [f"Variable inconnue : {k}" for k in features if k not in numeric | categorical | {ID_COL}]
-    for key, value in features.items():
-        if value is None:
-            continue
-        if key in numeric and isinstance(value, str):
-            errors.append(f"{key} doit être numérique (reçu {value!r})")
-        elif key in categorical and not isinstance(value, str):
-            errors.append(f"{key} doit être une chaîne de caractères (reçu {value!r})")
-    if errors:
-        raise HTTPException(422, errors)
+def _payload_frame(model: ScoringModel, application: BaseModel) -> tuple[pd.DataFrame, list[str]]:
+    """Convertit une demande déjà validée par Pydantic en DataFrame d'une ligne.
 
-    categories = schema.categories
+    Types, bornes et variables inconnues sont contrôlés par ``CreditApplication``
+    (erreur 422). Une modalité inconnue n'est qu'un avertissement : le modèle la
+    traite comme une valeur manquante, comme à l'entraînement.
+    """
+    features = application.model_dump(exclude={ID_COL}, exclude_unset=True)
+    categories = model.schema.categories
     warnings = [
         f"{key} : modalité « {value} » inconnue du modèle (traitée comme manquante)"
         for key, value in features.items()
-        if key in categorical and value is not None and value not in categories[key]
+        if key in categories and value is not None and value not in categories[key]
     ]
     return pd.DataFrame([features]), warnings
 

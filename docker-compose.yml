@@ -1,0 +1,35 @@
+# API + dashboard en local :  docker compose up --build
+#   API       -> http://127.0.0.1:8000/docs   (port modifiable : API_PORT=8001 docker compose up)
+#   Dashboard -> http://127.0.0.1:8501
+#
+# Les données clients (artifacts/*.parquet, générées par scripts/export_model.py) ne sont
+# pas dans l'image : elles sont montées en lecture seule depuis ./artifacts. Sans elles,
+# l'API démarre quand même (POST /predict fonctionne, les routes /clients renvoient 503).
+services:
+  api:
+    build: .
+    image: home-credit-scoring-api
+    ports:
+      - "${API_PORT:-8000}:8000"
+    environment:
+      CLIENTS_PATH: /data/clients.parquet
+      REFERENCE_PATH: /data/reference.parquet
+    volumes:
+      - ./artifacts:/data:ro
+      - predictions:/app/logs
+
+  dashboard:
+    build:
+      context: .
+      dockerfile: dashboard/Dockerfile
+    image: home-credit-scoring-dashboard
+    ports:
+      - "${DASHBOARD_PORT:-8501}:8501"
+    environment:
+      API_URL: http://api:8000
+    depends_on:
+      api:
+        condition: service_healthy
+
+volumes:
+  predictions:

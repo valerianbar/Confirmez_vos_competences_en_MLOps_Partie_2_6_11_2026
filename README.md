@@ -10,14 +10,18 @@
 ![MLflow](https://img.shields.io/badge/MLflow-tracking-0194E2?logo=mlflow&logoColor=white)
 ![FastAPI](https://img.shields.io/badge/FastAPI-API-009688?logo=fastapi&logoColor=white)
 ![Streamlit](https://img.shields.io/badge/Streamlit-dashboard-FF4B4B?logo=streamlit&logoColor=white)
+![Pydantic](https://img.shields.io/badge/Pydantic-v2-E92063?logo=pydantic&logoColor=white)
+![Docker](https://img.shields.io/badge/Docker-compose-2496ED?logo=docker&logoColor=white)
+[![CI/CD](https://github.com/valerianbar/Confirmez_vos_competences_en_MLOps_Partie_2_6_11_2026/actions/workflows/ci-cd.yml/badge.svg)](https://github.com/valerianbar/Confirmez_vos_competences_en_MLOps_Partie_2_6_11_2026/actions/workflows/ci-cd.yml)
 
 Projet du parcours **OpenClassrooms — Confirmez vos compétences en MLOps (Partie 2)**.
 Chaîne de *machine learning* complète sur les données
 **[Home Credit Default Risk](https://www.kaggle.com/c/home-credit-default-risk)** :
 de l'analyse exploratoire au **suivi d'expériences (MLflow)**, à l'**optimisation
 des hyperparamètres** et au **choix d'un seuil de décision métier** (partie 1), puis
-la **mise à disposition du modèle** : **API FastAPI**, **dashboard Streamlit** et
-**monitoring des prédictions** (partie 2).
+la **mise à disposition du modèle** : **API FastAPI** (entrées validées par **Pydantic**),
+**dashboard Streamlit**, **monitoring des prédictions**, **images Docker** et
+**CI/CD GitHub Actions** (partie 2).
 
 ---
 
@@ -189,14 +193,33 @@ curl -X POST http://127.0.0.1:8000/predict -H "Content-Type: application/json" \
 ```
 
 ```json
-{"score": 0.375, "threshold": 0.52, "decision": "accordé", "refused": false, "model_version": "1", "n_missing": 114, ...}
+{"score": 0.375, "threshold": 0.52, "decision": "accordé", "refused": false, "model_version": "2", "n_missing": 114, ...}
 ```
 
 Le **préprocessing** ([`api/preprocessing.py`](api/preprocessing.py)) reproduit exactement celui
 du notebook (anomalie `DAYS_EMPLOYED`, `|DAYS_BIRTH|`, one-hot, alignement) : un test vérifie
 qu'il redonne l'exemple d'entrée enregistré dans MLflow et les mêmes probabilités que le
-modèle du registry. Les variables absentes sont traitées comme manquantes ; une variable
-inconnue ou de mauvais type renvoie une erreur 422.
+modèle du registry.
+
+### Validation des entrées (Pydantic)
+
+Le schéma d'une demande (`CreditApplication`, [`api/schemas.py`](api/schemas.py)) est **généré à
+partir de `metadata.json`** : un champ par variable brute du modèle (120), toujours aligné
+sur la version exportée. Toutes les variables sont facultatives (absente = manquante),
+mais celles qui sont fournies sont contrôlées :
+
+| Règle | Exemple rejeté |
+|---|---|
+| variable inconnue (`extra="forbid"`) | `{"FOO": 1}` |
+| type strict (pas de conversion implicite) | `"AMT_CREDIT": "500000"`, `"CODE_GENDER": 1` |
+| bornes métier | `EXT_SOURCE_* ∉ [0, 1]`, `AMT_* < 0`, `DAYS_BIRTH > 0`, `FLAG_* ∉ [0, 1]`, `HOUR_APPR_PROCESS_START > 23` |
+| `DAYS_EMPLOYED` positif (sauf la valeur sentinelle 365243 du jeu de données) | `"DAYS_EMPLOYED": 120` |
+| valeurs non finies | `NaN`, `Infinity` |
+
+Une entrée invalide renvoie une **422** qui liste **toutes** les erreurs avec leur chemin
+(`features → EXT_SOURCE_2`). Une modalité catégorielle inconnue (ex. `CODE_GENDER = "X"`)
+est acceptée mais traitée comme manquante, avec un avertissement dans `warnings`. Les
+réponses de l'API sont elles aussi décrites par des modèles Pydantic (visibles dans `/docs`).
 
 ## 📊 Dashboard (Streamlit)
 
@@ -236,8 +259,60 @@ uv run python scripts/simulate_traffic.py --n 150 --drift 0.4   # scores externe
 uv run pytest
 ```
 
-20 tests : préprocessing identique au notebook, non-régression des prédictions, validation
-des entrées, additivité SHAP, routes de l'API, journal et PSI du monitoring.
+54 tests :
+
+- `test_preprocessing.py` : préprocessing identique au notebook, non-régression des prédictions ;
+- `test_schemas.py` : schéma Pydantic aligné sur le modèle, cas valides et invalides
+  (types, bornes, variables inconnues), les 48 744 vrais clients acceptés ;
+- `test_api.py` : toutes les routes, réponses validées par les modèles Pydantic, erreurs 422,
+  additivité SHAP, monitoring (une requête rejetée n'est pas journalisée) ;
+- `test_monitoring.py` : journal SQLite et PSI.
+
+## 🐳 Docker
+
+Deux images, construites avec **uv** à partir du `uv.lock` (dépendances figées), exécutées
+avec un utilisateur non root et dotées d'un `HEALTHCHECK` :
+
+| Image | Dockerfile | Contenu |
+|---|---|---|
+| API | [`Dockerfile`](Dockerfile) | `api/` + `artifacts/model/` + dépendances de l'API uniquement (sans MLflow, Streamlit ni notebook) |
+| Dashboard | [`dashboard/Dockerfile`](dashboard/Dockerfile) | `dashboard/app.py` + groupe `dashboard` (sans le modèle : il interroge l'API) |
+
+Tout lancer (après `scripts/export_model.py`, pour les données clients) :
+
+```bash
+docker compose up --build
+# API -> http://127.0.0.1:8000/docs · Dashboard -> http://127.0.0.1:8501
+```
+
+Les fichiers `artifacts/*.parquet` ne sont pas dans l'image : `docker compose` les monte en
+lecture seule, et le journal des prédictions est conservé dans un volume. Sans ces fichiers,
+l'API démarre quand même (`POST /predict` fonctionne, les routes `/clients` renvoient 503).
+Ports modifiables : `API_PORT=8001 DASHBOARD_PORT=8502 docker compose up`.
+
+Image de l'API seule, puis test de fumée (santé, prédiction, rejet 422) :
+
+```bash
+docker build -t home-credit-scoring-api .
+docker run -d -p 8000:8000 home-credit-scoring-api
+scripts/smoke_test.sh http://127.0.0.1:8000
+```
+
+> L'image de l'API pèse ~1,5 Go, surtout à cause de CatBoost et des dépendances qu'il impose
+> (scipy, matplotlib, plotly). Exporter le modèle en ONNX permettrait de l'alléger.
+
+## 🔁 CI/CD (GitHub Actions)
+
+Le workflow [`.github/workflows/ci-cd.yml`](.github/workflows/ci-cd.yml) s'exécute à chaque
+push et pull request :
+
+1. **Tests** : `uv sync --frozen` (dépendances de l'API + pytest) puis `pytest`.
+2. **Image API** : build Docker, démarrage du conteneur et [`scripts/smoke_test.sh`](scripts/smoke_test.sh).
+3. **Image dashboard** : build Docker et vérification que Streamlit démarre.
+
+Les images ne sont construites que si les tests passent. Sur un **push sur `main`**, elles sont
+publiées sur **GitHub Container Registry** (`ghcr.io/<owner>/<repo>/api` et `.../dashboard`,
+tags `latest` et `sha-<commit>`), sans secret à configurer (`GITHUB_TOKEN`).
 
 ## 🗂️ Structure
 
@@ -249,18 +324,25 @@ des entrées, additivité SHAP, routes de l'API, journal et PSI du monitoring.
 │   ├── preprocessing.py                      #   préprocessing identique au notebook
 │   ├── model.py                              #   chargement du modèle, prédiction, SHAP
 │   ├── monitoring.py                         #   journal SQLite des prédictions + PSI
-│   ├── schemas.py · config.py
-├── dashboard/app.py                          # dashboard Streamlit (client de l'API)
+│   ├── schemas.py                            #   schémas Pydantic (entrées générées depuis metadata.json)
+│   └── config.py                             #   chemins configurables par variables d'environnement
+├── dashboard/
+│   ├── app.py                                # dashboard Streamlit (client de l'API)
+│   └── Dockerfile                            # image du dashboard
 ├── scripts/
 │   ├── export_model.py                       # registry MLflow (@champion) -> artifacts/
-│   └── simulate_traffic.py                   # génère du trafic pour le monitoring
+│   ├── simulate_traffic.py                   # génère du trafic pour le monitoring
+│   └── smoke_test.sh                         # test de fumée d'une API déployée
 ├── artifacts/model/                          # modèle exporté + metadata.json (versionnés)
 ├── artifacts/*.parquet                       # clients + référence (générés, non versionnés)
 ├── tests/                                    # pytest (+ fixtures)
+├── Dockerfile · .dockerignore                # image de l'API
+├── docker-compose.yml                        # API + dashboard
+├── .github/workflows/ci-cd.yml               # CI/CD GitHub Actions
 ├── input/                                    # données Kaggle (non versionnées)
 ├── *.csv                                     # fichiers de soumission générés
 ├── mlflow.db / mlruns/                       # tracking MLflow (non versionnés)
-├── pyproject.toml · uv.lock                  # dépendances (uv)
+├── pyproject.toml · uv.lock                  # dépendances (uv, par groupes)
 └── README.md
 ```
 
@@ -271,6 +353,11 @@ Prérequis : **Python 3.13** et **[uv](https://docs.astral.sh/uv/)**.
 ```bash
 uv sync
 ```
+
+Les dépendances sont séparées en groupes dans `pyproject.toml` : celles du projet suffisent
+à l'API, et `uv sync` ajoute par défaut les groupes `dashboard`, `training` (notebook, MLflow,
+LightGBM, XGBoost…) et `dev` (pytest). Les images Docker et la CI n'installent que le
+nécessaire, par exemple `uv sync --no-default-groups --group dev` pour l'API et ses tests.
 
 **Données** (non versionnées, volumineuses) : télécharger depuis
 [Home Credit Default Risk — Data](https://www.kaggle.com/c/home-credit-default-risk/data)
@@ -300,7 +387,8 @@ l'API et le dashboard (voir plus haut).
 - [x] API de prédiction FastAPI (score, décision, explication SHAP)
 - [x] Dashboard Streamlit (client, comparaison, simulation, monitoring)
 - [x] Monitoring : journal des prédictions, latence, dérive du score (PSI)
-- [ ] Conteneurisation (Docker) et CI/CD (GitHub Actions)
+- [x] Validation des entrées et des réponses avec Pydantic
+- [x] Conteneurisation (Docker, docker compose) et CI/CD (GitHub Actions → GHCR)
 - [ ] Dérive des variables d'entrée (ex. Evidently) et alertes
 
 ## 👤 Auteur
