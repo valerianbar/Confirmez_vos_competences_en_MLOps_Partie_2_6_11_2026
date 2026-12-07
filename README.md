@@ -1,0 +1,308 @@
+# Confirmez vos compétences en MLOps — Partie 2 · Home Credit Default Risk
+
+![Python](https://img.shields.io/badge/Python-3.13-3776AB?logo=python&logoColor=white)
+![uv](https://img.shields.io/badge/package%20manager-uv-DE5FE9)
+![scikit-learn](https://img.shields.io/badge/scikit--learn-1.9-F7931E?logo=scikitlearn&logoColor=white)
+![LightGBM](https://img.shields.io/badge/LightGBM-4.7-9ACD32)
+![XGBoost](https://img.shields.io/badge/XGBoost-3.4-EB0F00)
+![CatBoost](https://img.shields.io/badge/CatBoost-1.2-FFCC00)
+![SHAP](https://img.shields.io/badge/SHAP-explainability-1F77B4)
+![MLflow](https://img.shields.io/badge/MLflow-tracking-0194E2?logo=mlflow&logoColor=white)
+![FastAPI](https://img.shields.io/badge/FastAPI-API-009688?logo=fastapi&logoColor=white)
+![Streamlit](https://img.shields.io/badge/Streamlit-dashboard-FF4B4B?logo=streamlit&logoColor=white)
+
+Projet du parcours **OpenClassrooms — Confirmez vos compétences en MLOps (Partie 2)**.
+Chaîne de *machine learning* complète sur les données
+**[Home Credit Default Risk](https://www.kaggle.com/c/home-credit-default-risk)** :
+de l'analyse exploratoire au **suivi d'expériences (MLflow)**, à l'**optimisation
+des hyperparamètres** et au **choix d'un seuil de décision métier** (partie 1), puis
+la **mise à disposition du modèle** : **API FastAPI**, **dashboard Streamlit** et
+**monitoring des prédictions** (partie 2).
+
+---
+
+## Problème
+
+Prédire si un client remboursera son prêt ou fera **défaut**, à partir de sa
+demande de crédit.
+
+- **Type** : classification binaire supervisée (`TARGET = 0` remboursé · `TARGET = 1` défaut).
+- **Classes déséquilibrées** : ~92 % remboursent, ~8 % font défaut.
+- **Sortie** : une **probabilité** de défaut, convertie en décision via un **seuil**.
+
+## Pipeline
+
+Tout est dans [`start-here-a-gentle-introduction.ipynb`](start-here-a-gentle-introduction.ipynb) :
+
+1. **EDA** — cible, valeurs manquantes, anomalies, corrélations.
+2. **Préparation** — encodage (label / one-hot), imputation, mise à l'échelle, alignement train/test.
+3. **Feature engineering** — ratios métier + features polynomiales.
+4. **Comparaison de modèles** — protocole unifié (K-Fold, ROC AUC out-of-fold).
+5. **Interprétabilité** — analyse **SHAP** (globale + locale).
+6. **Suivi d'expériences** — **MLflow** (paramètres, métriques, graphiques).
+7. **Optimisation des hyperparamètres** — **GridSearchCV** sur les 3 boosters.
+8. **Décision métier** — choix du **seuil** sur la classe minoritaire (recall / coût).
+
+##  Modèles comparés
+
+Évalués avec le **même protocole** (K-Fold 5 plis, `random_state=50`, ROC AUC
+out-of-fold, déséquilibre géré par pondération « balanced ») via `run_cv_model(...)`.
+
+| Modèle | Famille | ROC AUC OOF (indicatif) |
+|---|---|---|
+| Régression logistique | Linéaire | ≈ 0.67 |
+| Random Forest | Bagging | ≈ 0.68 |
+| **LightGBM** | Gradient boosting | ≈ 0.76 |
+| **XGBoost** | Gradient boosting | ≈ 0.76 |
+| **CatBoost** | Gradient boosting | ≈ 0.76 |
+
+---
+
+## Métriques
+
+Le suivi MLflow enregistre, pour chaque modèle, deux familles de métriques.
+
+### Métriques de classement (qualité du modèle)
+
+| Métrique | Définition | Lecture |
+|---|---|---|
+| `valid_auc_oof` | ROC AUC sur les prédictions **out-of-fold** (chaque ligne prédite par un modèle qui ne l'a pas vue) | **métrique de référence** : le plus haut gagne (0.5 = hasard, 1 = parfait) |
+| `train_auc` | ROC AUC sur les données d'entraînement | toujours optimiste ; sert seulement de comparaison |
+| `overfit_gap` | `train_auc − valid_auc_oof` | **surapprentissage** : plus c'est petit, mieux le modèle généralise |
+| `best_cv_roc_auc` | ROC AUC du meilleur réglage GridSearch (CV 3 plis, sous-échantillon) | interne au tuning — **non comparable** au `valid_auc_oof` (protocole/taille différents) |
+
+> **ROC AUC** = qualité du **classement** des probabilités, indépendante du seuil.
+> On l'utilise car l'accuracy est trompeuse sur des classes déséquilibrées.
+
+### Métriques de décision (au seuil métier)
+
+Une fois un **seuil** choisi, on compte les erreurs via la matrice de confusion :
+**FN** = défaut manqué (prêt accordé à tort), **FP** = bon client refusé.
+
+| Métrique | Définition | Lecture |
+|---|---|---|
+| `threshold_cost` | seuil retenu (minimise le coût métier) | au-dessus → refus, en-dessous → accord |
+| `recall_at_threshold` | `TP / (TP + FN)` | **% de défauts attrapés** (clé sur la classe minoritaire) |
+| `precision_at_threshold` | `TP / (TP + FP)` | parmi les « défauts » prédits, % de vrais |
+| `f2_at_threshold` | F-score pondérant le **recall** 4× la précision (β = 2) | favorise la détection des défauts |
+| `cost_at_threshold` | `cost_fn × FN + cost_fp × FP` | **coût métier total** minimisé |
+
+> Le coût se règle via `cost_fn` (défaut manqué, défaut = 10) et `cost_fp`
+> (bon client refusé, défaut = 1). Plus le ratio est élevé, plus le seuil baisse
+> (on refuse plus large pour attraper les défauts).
+
+## 🔍 Interprétabilité (SHAP)
+
+`TreeExplainer` décompose chaque prédiction en contributions additives :
+
+- **Global** (bar / beeswarm) : `EXT_SOURCE_1/2/3` dominent largement.
+- **Local** (waterfall) : explique *pourquoi* un dossier précis est jugé risqué.
+
+## Suivi d'expériences (MLflow)
+
+Backend **SQLite**. Chaque modèle est journalisé dans **un run unifié** (`*_final`)
+contenant **les mêmes métriques et graphiques pour tous**, donc directement comparables :
+
+- **Paramètres** : modèle, hyperparamètres optimisés, coûts métier.
+- **Métriques** : les 9 métriques ci-dessus (classement + décision).
+- **Artefacts (PNG)** : `threshold_curves_<model>.png` (Precision-Recall, métriques
+  selon le seuil, coût métier) et `feature_importances_<model>.png`.
+
+Lancer l'interface :
+
+```bash
+uv run mlflow ui --backend-store-uri sqlite:///mlflow.db --port 5001
+# puis http://127.0.0.1:5001  (experience "home_credit_default_risk", runs *_final)
+```
+
+> **macOS :** le port 5000 est occupé par le récepteur AirPlay. `http://localhost:5000`
+> renvoie alors une erreur **403** d'AirPlay au lieu de MLflow : d'où `--port 5001`
+> (ou ouvrir `http://127.0.0.1:5000`). Dans l'interface, choisir l'onglet
+> **Model training** (et non *GenAI*) pour voir les runs et le Model Registry.
+
+## 🛠️ Optimisation des hyperparamètres (GridSearchCV)
+
+`GridSearchCV` (scoring `roc_auc`, CV stratifiée) sur les 3 boosters, sur un
+**sous-échantillon** pour rester rapide. Les meilleurs hyperparamètres sont ensuite
+**réévalués en CV complète** sur toutes les données dans le run `*_final`.
+
+| Modèle | Hyperparamètres réglés |
+|---|---|
+| LightGBM | `num_leaves`, `learning_rate`, `n_estimators` |
+| XGBoost | `max_depth`, `learning_rate`, `n_estimators` |
+| CatBoost | `depth`, `learning_rate`, `iterations` |
+
+## 🎚️ Choix du seuil de décision (métier)
+
+Sur les probabilités **out-of-fold**, on choisit le seuil sur la classe
+minoritaire (`TARGET = 1`) : courbe Precision-Recall, courbes Precision / Recall /
+F2 selon le seuil, **courbe de coût métier** → seuil coût-optimal et seuil F2-optimal,
+avec un tableau comparatif (défauts détectés / manqués, bons clients refusés).
+
+## API de scoring (FastAPI)
+
+L'API sert le modèle **CatBoost `home_credit_default_cat@champion`** du Model Registry,
+avec son **seuil métier (0.52)**. Elle ne dépend pas de MLflow au runtime : le modèle est
+d'abord exporté vers `artifacts/`.
+
+```
+MLflow Registry (@champion) ──export_model.py──► artifacts/ ──► API FastAPI ──► Dashboard Streamlit
+                                                                     │
+                                                                     └──► logs/predictions.db (monitoring)
+```
+
+**1. Exporter le modèle** (à refaire après chaque nouvelle version `champion`) :
+
+```bash
+uv run python scripts/export_model.py
+```
+
+Produit `artifacts/model/model.cbm` + `metadata.json` (version, seuil, métriques, schéma
+des 242 features), `artifacts/clients.parquet` (48 744 demandes de `application_test.csv`)
+et `artifacts/reference.parquet` (20 000 clients d'entraînement scorés, référence pour la
+comparaison et la dérive).
+
+**2. Lancer l'API** puis ouvrir la documentation interactive sur http://127.0.0.1:8000/docs :
+
+```bash
+uv run uvicorn api.main:app --reload
+```
+
+| Méthode | Route | Rôle |
+|---|---|---|
+| GET | `/health` | état du service, version du modèle |
+| GET | `/model` | carte du modèle : seuil, métriques MLflow, importance globale |
+| GET | `/clients` · `/clients/{id}` | liste / variables brutes d'un client |
+| GET | `/clients/{id}/predict` | score + décision pour un client connu |
+| POST | `/predict` | score + décision pour une demande brute (JSON) |
+| GET | `/clients/{id}/explain` · POST `/explain` | contributions SHAP regroupées par variable |
+| GET | `/population/{variable}` | distribution d'une variable (remboursé / défaut) |
+| GET | `/monitoring/summary` | volume, taux de refus, latence, dérive du score (PSI) |
+| GET · DELETE | `/monitoring/predictions` | journal des prédictions |
+
+Exemple :
+
+```bash
+curl -X POST http://127.0.0.1:8000/predict -H "Content-Type: application/json" \
+  -d '{"features": {"CODE_GENDER": "F", "AMT_INCOME_TOTAL": 135000, "AMT_CREDIT": 568800,
+       "DAYS_BIRTH": -19241, "EXT_SOURCE_2": 0.79, "EXT_SOURCE_3": 0.16}}'
+```
+
+```json
+{"score": 0.375, "threshold": 0.52, "decision": "accordé", "refused": false, "model_version": "1", "n_missing": 114, ...}
+```
+
+Le **préprocessing** ([`api/preprocessing.py`](api/preprocessing.py)) reproduit exactement celui
+du notebook (anomalie `DAYS_EMPLOYED`, `|DAYS_BIRTH|`, one-hot, alignement) : un test vérifie
+qu'il redonne l'exemple d'entrée enregistré dans MLflow et les mêmes probabilités que le
+modèle du registry. Les variables absentes sont traitées comme manquantes ; une variable
+inconnue ou de mauvais type renvoie une erreur 422.
+
+## 📊 Dashboard (Streamlit)
+
+```bash
+uv run streamlit run dashboard/app.py      # http://localhost:8501 (l'API doit tourner)
+```
+
+Le dashboard n'interroge que l'API (variable `API_URL`, par défaut `http://127.0.0.1:8000`) :
+
+- **Client** : probabilité de défaut, décision par rapport au seuil, profil, et explication
+  SHAP (les variables qui augmentent ou diminuent le risque).
+- **Comparaison** : position du client dans la distribution des clients remboursés / en défaut.
+- **Simulation** : modifier revenu, crédit, âge, scores externes… et recalculer le score.
+- **Monitoring** : prédictions servies, taux de refus, latence, et **dérive du score (PSI)**
+  par rapport à la référence d'entraînement.
+- **Modèle** : version, métriques MLflow, importance globale des variables.
+
+> **Port 8000 déjà occupé ?** (par exemple par un conteneur Docker : `docker ps`, `lsof -i :8000`)
+> Sur macOS, `localhost` peut alors pointer vers l'autre service (IPv6) au lieu de l'API.
+> Lancez l'API sur un autre port et indiquez-le au dashboard :
+>
+> ```bash
+> uv run uvicorn api.main:app --port 8001
+> API_URL=http://127.0.0.1:8001 uv run streamlit run dashboard/app.py
+> ```
+
+Pour alimenter le monitoring (et provoquer une dérive avec `--drift`) :
+
+```bash
+uv run python scripts/simulate_traffic.py --n 300
+uv run python scripts/simulate_traffic.py --n 150 --drift 0.4   # scores externes -40 % -> PSI en hausse
+```
+
+## ✅ Tests
+
+```bash
+uv run pytest
+```
+
+20 tests : préprocessing identique au notebook, non-régression des prédictions, validation
+des entrées, additivité SHAP, routes de l'API, journal et PSI du monitoring.
+
+## 🗂️ Structure
+
+```
+.
+├── start-here-a-gentle-introduction.ipynb   # notebook principal (EDA → modèles → SHAP → MLflow → tuning → seuil)
+├── api/                                      # API FastAPI
+│   ├── main.py                               #   routes
+│   ├── preprocessing.py                      #   préprocessing identique au notebook
+│   ├── model.py                              #   chargement du modèle, prédiction, SHAP
+│   ├── monitoring.py                         #   journal SQLite des prédictions + PSI
+│   ├── schemas.py · config.py
+├── dashboard/app.py                          # dashboard Streamlit (client de l'API)
+├── scripts/
+│   ├── export_model.py                       # registry MLflow (@champion) -> artifacts/
+│   └── simulate_traffic.py                   # génère du trafic pour le monitoring
+├── artifacts/model/                          # modèle exporté + metadata.json (versionnés)
+├── artifacts/*.parquet                       # clients + référence (générés, non versionnés)
+├── tests/                                    # pytest (+ fixtures)
+├── input/                                    # données Kaggle (non versionnées)
+├── *.csv                                     # fichiers de soumission générés
+├── mlflow.db / mlruns/                       # tracking MLflow (non versionnés)
+├── pyproject.toml · uv.lock                  # dépendances (uv)
+└── README.md
+```
+
+## ⚙️ Installation
+
+Prérequis : **Python 3.13** et **[uv](https://docs.astral.sh/uv/)**.
+
+```bash
+uv sync
+```
+
+**Données** (non versionnées, volumineuses) : télécharger depuis
+[Home Credit Default Risk — Data](https://www.kaggle.com/c/home-credit-default-risk/data)
+et placer les fichiers dans `input/` (`application_train.csv`, `application_test.csv`, …).
+
+## ▶️ Utilisation
+
+```bash
+uv run jupyter lab      # ouvrir et exécuter le notebook de haut en bas
+```
+
+Le notebook produit les fichiers de soumission Kaggle, enregistre les runs dans
+MLflow et génère les graphiques d'analyse. Ensuite : `scripts/export_model.py`, puis
+l'API et le dashboard (voir plus haut).
+
+## 🛣️ Roadmap
+
+- [x] EDA, préparation des données et feature engineering
+- [x] Baseline (régression logistique) et Random Forest
+- [x] Comparaison LightGBM / XGBoost / CatBoost (protocole unifié)
+- [x] Interprétabilité SHAP (globale + locale)
+- [x] Suivi d'expériences MLflow (métriques + graphiques)
+- [x] Optimisation des hyperparamètres (GridSearchCV sur les 3 boosters)
+- [x] Choix du seuil de décision (F2 / coût métier)
+- [x] Runs unifiés `*_final` (mêmes métriques + graphiques pour tous les modèles)
+- [x] *Model registry* MLflow — CatBoost enregistré sous `home_credit_default_cat` (alias `champion`)
+- [x] API de prédiction FastAPI (score, décision, explication SHAP)
+- [x] Dashboard Streamlit (client, comparaison, simulation, monitoring)
+- [x] Monitoring : journal des prédictions, latence, dérive du score (PSI)
+- [ ] Conteneurisation (Docker) et CI/CD (GitHub Actions)
+- [ ] Dérive des variables d'entrée (ex. Evidently) et alertes
+
+## 👤 Auteur
+
+**Valérian Barreau** — parcours *AI Engineer* / OpenClassrooms.

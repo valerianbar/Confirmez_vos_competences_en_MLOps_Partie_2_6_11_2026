@@ -1,0 +1,39 @@
+[project]
+name = "valerian-barreau-confirmez-vos-competences-en-mlops-partie-2-6-11-2026"
+version = "0.1.0"
+description = "Scoring crédit Home Credit : API FastAPI, dashboard Streamlit et suivi MLflow"
+readme = "README.md"
+requires-python = ">=3.13"
+dependencies = [
+    "catboost>=1.2.10",
+    "fastapi>=0.115",
+    "lightgbm>=4.7.0",
+    "matplotlib>=3.11.1",
+    "mlflow>=3.16.0",
+    "numpy>=2.5.3",
+    "pandas>=3.0.5",
+    "plotly>=5.24",
+    "pyarrow>=17",
+    "requests>=2.32",
+    "scikit-learn>=1.9.0",
+    "seaborn>=0.13.2",
+    "shap>=0.52.0",
+    "streamlit>=1.40",
+    "uvicorn[standard]>=0.30",
+    "xgboost>=3.4.1",
+]
+
+[dependency-groups]
+dev = [
+    "httpx>=0.27",
+    "ipykernel>=7.4.0",
+    "pytest>=8.3",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+filterwarnings = [
+    # starlette recommande httpx2 pour son TestClient ; httpx reste fonctionnel
+    "ignore:Using .httpx. with .starlette.testclient. is deprecated",
+]

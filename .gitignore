@@ -1,0 +1,35 @@
+# Données Kaggle (volumineuses, à télécharger séparément)
+input/
+
+# Tracking MLflow (local)
+mlflow.db
+mlruns/
+mlartifacts/
+
+# Environnement virtuel
+.venv/
+
+# Python / Jupyter
+__pycache__/
+*.py[cod]
+.ipynb_checkpoints/
+
+# Fichiers générés par CatBoost
+catboost_info/
+
+# macOS
+.DS_Store
+
+# Données exportées pour l'API (régénérées par scripts/export_model.py)
+artifacts/*.parquet
+
+# Journal des prédictions de l'API
+logs/
+
+# Variables d'environnement / secrets (Docker, CI)
+.env
+.env.*
+
+# Outils locaux (assistants de code, liens vers .venv)
+.agents/
+.claude/

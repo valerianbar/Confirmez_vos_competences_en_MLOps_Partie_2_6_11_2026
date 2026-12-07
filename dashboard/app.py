@@ -1,0 +1,588 @@
+"""Dashboard Streamlit — scoring crédit Home Credit.
+
+Le dashboard ne charge pas le modèle : il interroge uniquement l'API FastAPI.
+
+Lancer l'API      :  uv run uvicorn api.main:app
+Lancer le dashboard :  uv run streamlit run dashboard/app.py
+"""
+
+from __future__ import annotations
+
+import os
+from datetime import datetime
+
+import pandas as pd
+import plotly.graph_objects as go
+import requests
+import streamlit as st
+
+# 127.0.0.1 plutôt que localhost : sur macOS, localhost peut d'abord résoudre en IPv6 (::1)
+# et tomber sur un autre service du même port (ex. un conteneur Docker), pas sur uvicorn.
+API_URL = os.getenv("API_URL", "http://127.0.0.1:8000").rstrip("/")
+DAYS_EMPLOYED_ANOMALY = 365243
+LOCAL_TZ = datetime.now().astimezone().tzinfo
+
+st.set_page_config(page_title="Scoring crédit", page_icon="💳", layout="wide")
+
+# --------------------------------------------------------------------------- palette
+# Palette de référence (skill dataviz), validée en clair et en sombre.
+_LIGHT = {"s1": "#2a78d6", "s2": "#eb6834", "up": "#e34948", "down": "#2a78d6", "muted": "#898781"}
+_DARK = {"s1": "#3987e5", "s2": "#d95926", "up": "#e66767", "down": "#3987e5", "muted": "#898781"}
+GOOD, CRITICAL = "#0ca30c", "#d03b3b"  # couleurs de statut (toujours avec icône + libellé)
+
+
+def palette() -> dict[str, str]:
+    try:
+        return _DARK if st.context.theme.type == "dark" else _LIGHT
+    except AttributeError:
+        return _LIGHT
+
+
+C = palette()
+
+FEATURE_LABELS = {
+    "EXT_SOURCE_1": "Score externe 1",
+    "EXT_SOURCE_2": "Score externe 2",
+    "EXT_SOURCE_3": "Score externe 3",
+    "DAYS_BIRTH": "Âge",
+    "DAYS_EMPLOYED": "Ancienneté dans l'emploi",
+    "DAYS_ID_PUBLISH": "Ancienneté de la pièce d'identité",
+    "DAYS_REGISTRATION": "Ancienneté de l'enregistrement",
+    "DAYS_LAST_PHONE_CHANGE": "Dernier changement de téléphone",
+    "AMT_INCOME_TOTAL": "Revenu annuel",
+    "AMT_CREDIT": "Montant du crédit",
+    "AMT_ANNUITY": "Annuité",
+    "AMT_GOODS_PRICE": "Prix du bien financé",
+    "CNT_CHILDREN": "Nombre d'enfants",
+    "CNT_FAM_MEMBERS": "Taille du foyer",
+    "CODE_GENDER": "Genre",
+    "FLAG_OWN_CAR": "Possède une voiture",
+    "FLAG_OWN_REALTY": "Possède un logement",
+    "OWN_CAR_AGE": "Âge du véhicule",
+    "NAME_CONTRACT_TYPE": "Type de contrat",
+    "NAME_EDUCATION_TYPE": "Niveau d'études",
+    "NAME_INCOME_TYPE": "Type de revenu",
+    "NAME_FAMILY_STATUS": "Situation familiale",
+    "NAME_HOUSING_TYPE": "Logement",
+    "OCCUPATION_TYPE": "Profession",
+    "ORGANIZATION_TYPE": "Secteur de l'employeur",
+    "REGION_RATING_CLIENT_W_CITY": "Note de la région (ville)",
+    "REGION_POPULATION_RELATIVE": "Densité de population de la région",
+    "DEF_30_CNT_SOCIAL_CIRCLE": "Défauts dans l'entourage (30 j)",
+    "DEF_60_CNT_SOCIAL_CIRCLE": "Défauts dans l'entourage (60 j)",
+    "FLAG_DOCUMENT_3": "Document 3 fourni",
+}
+
+COMPARE_FEATURES = [
+    "EXT_SOURCE_3",
+    "EXT_SOURCE_2",
+    "EXT_SOURCE_1",
+    "DAYS_BIRTH",
+    "DAYS_EMPLOYED",
+    "AMT_INCOME_TOTAL",
+    "AMT_CREDIT",
+    "AMT_ANNUITY",
+    "AMT_GOODS_PRICE",
+    "NAME_EDUCATION_TYPE",
+    "NAME_INCOME_TYPE",
+    "NAME_FAMILY_STATUS",
+    "CODE_GENDER",
+    "OCCUPATION_TYPE",
+]
+
+PROFILE_FEATURES = [
+    "CODE_GENDER",
+    "DAYS_BIRTH",
+    "NAME_FAMILY_STATUS",
+    "CNT_CHILDREN",
+    "NAME_EDUCATION_TYPE",
+    "NAME_INCOME_TYPE",
+    "OCCUPATION_TYPE",
+    "DAYS_EMPLOYED",
+    "AMT_INCOME_TOTAL",
+    "NAME_CONTRACT_TYPE",
+    "AMT_CREDIT",
+    "AMT_ANNUITY",
+    "AMT_GOODS_PRICE",
+    "EXT_SOURCE_1",
+    "EXT_SOURCE_2",
+    "EXT_SOURCE_3",
+]
+
+
+def label(feature: str) -> str:
+    return FEATURE_LABELS.get(feature, feature)
+
+
+def fmt_number(value: float, decimals: int = 0) -> str:
+    return f"{value:,.{decimals}f}".replace(",", " ")
+
+
+def fmt_value(feature: str, value) -> str:
+    """Valeur brute -> texte lisible (jours -> années, montants, etc.)."""
+    if value is None:
+        return "non renseigné"
+    if isinstance(value, str):
+        return value
+    if feature == "DAYS_BIRTH":
+        return f"{abs(value) / 365:.0f} ans"
+    if feature == "DAYS_EMPLOYED":
+        return "non renseignée (anomalie)" if value == DAYS_EMPLOYED_ANOMALY else f"{abs(value) / 365:.1f} ans"
+    if feature.startswith("DAYS_"):
+        return f"{fmt_number(abs(value))} jours"
+    if feature.startswith("AMT_"):
+        return fmt_number(value)
+    if feature.startswith("EXT_SOURCE"):
+        return f"{value:.3f}"
+    if float(value).is_integer():
+        return str(int(value))
+    return f"{value:.3g}"
+
+
+def display_scale(feature: str) -> tuple[float, str]:
+    """(facteur, unité) pour afficher une variable numérique sur un axe."""
+    if feature in ("DAYS_BIRTH", "DAYS_EMPLOYED"):
+        return -1 / 365, "années"
+    if feature.startswith("DAYS_"):
+        return -1, "jours"
+    return 1, ""
+
+
+def pct(value: float | None, decimals: int = 1) -> str:
+    return "—" if value is None else f"{100 * value:.{decimals}f} %"
+
+
+def chart(fig: go.Figure, height: int = 380) -> None:
+    fig.update_layout(
+        height=height,
+        margin=dict(l=10, r=10, t=40, b=10),
+        legend=dict(orientation="h", yanchor="bottom", y=1.02, x=0),
+        barcornerradius=4,
+        hoverlabel=dict(namelength=-1),
+    )
+    st.plotly_chart(fig, width="stretch", config={"displaylogo": False})
+
+
+# --------------------------------------------------------------------------- API
+
+
+class ApiError(RuntimeError):
+    pass
+
+
+def _call(method: str, path: str, **kwargs) -> dict | list:
+    try:
+        response = requests.request(method, f"{API_URL}{path}", timeout=30, **kwargs)
+    except requests.ConnectionError as exc:
+        raise ApiError(f"API injoignable sur {API_URL}") from exc
+    if not response.ok:
+        try:
+            detail = response.json().get("detail", response.text)
+        except ValueError:
+            detail = response.text
+        raise ApiError(f"{response.status_code} — {detail}")
+    return response.json()
+
+
+def api_get(path: str, **params) -> dict | list:
+    return _call("GET", path, params=params or None)
+
+
+def api_post(path: str, payload: dict, **params) -> dict:
+    return _call("POST", path, json=payload, params=params or None)
+
+
+@st.cache_data(ttl=300, show_spinner=False)
+def get_model_info() -> dict:
+    return api_get("/model", top=20)
+
+
+@st.cache_data(ttl=300, show_spinner=False)
+def get_client(client_id: int) -> dict:
+    return api_get(f"/clients/{client_id}")
+
+
+@st.cache_data(ttl=600, show_spinner=False)
+def get_prediction(client_id: int) -> dict:
+    # mis en cache : un client consulté n'est journalisé qu'une fois (pas à chaque rerun)
+    return api_get(f"/clients/{client_id}/predict")
+
+
+@st.cache_data(ttl=600, show_spinner=False)
+def get_explanation(client_id: int, top: int) -> dict:
+    return api_get(f"/clients/{client_id}/explain", top=top)
+
+
+@st.cache_data(ttl=600, show_spinner=False)
+def get_population(feature: str, bins: int = 20) -> dict:
+    return api_get(f"/population/{feature}", bins=bins)
+
+
+# --------------------------------------------------------------------------- sidebar
+
+try:
+    health = api_get("/health")
+    if "model_name" not in health:
+        raise ApiError(
+            f"Un service répond sur {API_URL}, mais ce n'est pas l'API de scoring : "
+            "le port est probablement occupé par une autre application (par exemple un conteneur Docker)."
+        )
+    model_info = get_model_info()
+except ApiError as exc:
+    st.error(str(exc), title="API de scoring introuvable")
+    st.markdown(
+        "Lancez l'API dans un terminal, puis rechargez la page. "
+        "Si le port 8000 est déjà pris (`lsof -i :8000`), utilisez un autre port :"
+    )
+    st.code(
+        "uv run uvicorn api.main:app --port 8001\n"
+        "API_URL=http://127.0.0.1:8001 uv run streamlit run dashboard/app.py",
+        language="bash",
+    )
+    st.stop()
+
+THRESHOLD = model_info["threshold"]
+
+with st.sidebar:
+    st.title("💳 Scoring crédit")
+    st.caption(
+        f"Modèle **{health['model_name']}** v{health['model_version']} "
+        f"(@{model_info['alias']}) · seuil métier **{pct(THRESHOLD, 0)}**"
+    )
+    st.success(f"API connectée · {fmt_number(health['clients_loaded'])} clients", icon="✅")
+
+    if "client_id" not in st.session_state:
+        st.session_state.client_id = 100001
+    if st.button("🎲 Client au hasard", width="stretch"):
+        st.session_state.client_id = api_get("/clients", limit=1, random=True)["ids"][0]
+    client_id = int(st.number_input("Identifiant client (SK_ID_CURR)", step=1, key="client_id"))
+    st.caption(f"API : `{API_URL}` · [documentation]({API_URL}/docs)")
+
+try:
+    client = get_client(client_id)
+except ApiError as exc:
+    st.error(f"Client {client_id} : {exc}")
+    st.stop()
+
+features: dict = client["features"]
+prediction = get_prediction(client_id)
+
+tab_client, tab_compare, tab_sim, tab_monitoring, tab_model = st.tabs(
+    ["🔎 Client", "👥 Comparaison", "🧪 Simulation", "📈 Monitoring", "ℹ️ Modèle"]
+)
+
+
+def decision_badge(pred: dict) -> str:
+    return "⛔ Refusé" if pred["refused"] else "✅ Accordé"
+
+
+def score_bullet(score: float, refused: bool) -> go.Figure:
+    fig = go.Figure(
+        go.Indicator(
+            mode="gauge",
+            value=100 * score,
+            gauge=dict(
+                shape="bullet",
+                axis=dict(range=[0, 100], ticksuffix=" %"),
+                bar=dict(color=CRITICAL if refused else GOOD, thickness=0.45),
+                threshold=dict(line=dict(color=C["muted"], width=3), thickness=0.9, value=100 * THRESHOLD),
+                steps=[dict(range=[0, 100 * THRESHOLD], color="rgba(12,163,12,0.10)"),
+                       dict(range=[100 * THRESHOLD, 100], color="rgba(208,59,59,0.10)")],
+            ),
+            domain=dict(x=[0, 1], y=[0, 1]),
+        )
+    )
+    fig.update_layout(height=90, margin=dict(l=10, r=20, t=10, b=25))
+    return fig
+
+
+# --------------------------------------------------------------------------- onglet Client
+
+with tab_client:
+    st.subheader(f"Client {client_id}")
+    m1, m2, m3, m4 = st.columns(4)
+    m1.metric("Probabilité de défaut", pct(prediction["score"]))
+    m2.metric("Seuil métier", pct(THRESHOLD, 0))
+    m3.metric("Décision", decision_badge(prediction))
+    gap = prediction["score"] - THRESHOLD
+    m4.metric("Écart au seuil", f"{100 * gap:+.1f} pts")
+    st.plotly_chart(score_bullet(prediction["score"], prediction["refused"]), width="stretch",
+                    config={"displayModeBar": False})
+    st.caption(
+        "Le crédit est refusé quand la probabilité de défaut atteint le seuil métier "
+        f"({pct(THRESHOLD, 0)}). Le seuil minimise le coût total : un défaut non détecté coûte "
+        "10 fois plus cher qu'un bon client refusé. Le modèle est entraîné avec des classes "
+        "rééquilibrées : la probabilité est un score de risque relatif, pas un taux de défaut réel."
+    )
+
+    col_profile, col_shap = st.columns([2, 3], gap="large")
+    with col_profile:
+        st.markdown("#### Profil")
+        rows = [{"Variable": label(f), "Valeur": fmt_value(f, features.get(f))} for f in PROFILE_FEATURES]
+        income, annuity = features.get("AMT_INCOME_TOTAL"), features.get("AMT_ANNUITY")
+        if income and annuity:
+            rows.insert(11, {"Variable": "Taux d'effort (annuité / revenu)", "Valeur": pct(annuity / income)})
+        st.dataframe(pd.DataFrame(rows), hide_index=True, width="stretch", height=640)
+
+    with col_shap:
+        st.markdown("#### Pourquoi ce score ?")
+        top = st.slider("Nombre de variables affichées", 5, 20, 10, key="shap_top")
+        explanation = get_explanation(client_id, top)
+        contrib = pd.DataFrame(explanation["contributions"])
+        contrib["libellé"] = [f"{label(f)} = {fmt_value(f, v)}" for f, v in zip(contrib.feature, contrib.value)]
+        contrib = pd.concat(
+            [contrib, pd.DataFrame([{"libellé": "Autres variables", "contribution": explanation["others"]}])],
+            ignore_index=True,
+        ).iloc[::-1]
+
+        fig = go.Figure()
+        for positive, name, color in [(True, "Augmente le risque", C["up"]), (False, "Diminue le risque", C["down"])]:
+            part = contrib[(contrib.contribution > 0) == positive]
+            fig.add_bar(
+                x=part.contribution, y=part["libellé"], orientation="h", name=name, marker_color=color,
+                hovertemplate="%{y}<br>contribution : %{x:+.3f}<extra></extra>",
+            )
+        fig.update_layout(barmode="relative", bargap=0.25,
+                          xaxis_title="Contribution au score (log-odds, valeurs SHAP)",
+                          yaxis=dict(categoryorder="array", categoryarray=list(contrib["libellé"])))
+        chart(fig, height=max(360, 34 * len(contrib) + 80))
+        st.caption(
+            "Chaque barre indique de combien une variable du client déplace son score par rapport "
+            "au client moyen. Les variables catégorielles sont regroupées (somme de leurs modalités)."
+        )
+        with st.expander("Voir les données"):
+            st.dataframe(contrib.iloc[::-1][["libellé", "contribution"]], hide_index=True, width="stretch")
+
+
+# --------------------------------------------------------------------------- onglet Comparaison
+
+with tab_compare:
+    st.subheader("Le client face à la population de référence")
+    feature = st.selectbox("Variable", COMPARE_FEATURES, format_func=label)
+    pop = get_population(feature)
+    value = features.get(feature)
+    st.caption(
+        f"Échantillon de {fmt_number(pop['n_reference'])} clients de l'entraînement "
+        f"(taux de défaut moyen {pct(pop['overall_default_rate'])}). "
+        f"Valeur du client : **{fmt_value(feature, value)}**."
+    )
+
+    table = pd.DataFrame({
+        "Classe": pop["labels"],
+        "Part des clients remboursés": pop["repaid_share"],
+        "Part des clients en défaut": pop["default_share"],
+        "Taux de défaut": pop["default_rate"],
+    })
+
+    if pop["kind"] == "numeric":
+        factor, unit = display_scale(feature)
+        x = [float(v) * factor for v in pop["labels"]]
+        fig = go.Figure()
+        for name, shares, color in [("Remboursé", pop["repaid_share"], C["s1"]),
+                                    ("Défaut", pop["default_share"], C["s2"])]:
+            fig.add_scatter(x=x, y=shares, name=name, mode="lines", line=dict(color=color, width=2),
+                            hovertemplate=f"{name}<br>%{{x:.3g}} {unit}<br>%{{y:.1%}} des clients<extra></extra>")
+            peak = max(range(len(shares)), key=shares.__getitem__)
+            fig.add_annotation(x=x[peak], y=shares[peak], text=name, showarrow=False, yshift=12,
+                               font=dict(color=color))
+        if value is not None and not (feature == "DAYS_EMPLOYED" and value == DAYS_EMPLOYED_ANOMALY):
+            fig.add_vline(x=float(value) * factor, line=dict(color=C["muted"], width=2),
+                          annotation_text="Client", annotation_position="top")
+        fig.update_layout(xaxis_title=f"{label(feature)} {f'({unit})' if unit else ''}",
+                          yaxis_title="Part des clients", yaxis_tickformat=".0%")
+        chart(fig, height=420)
+    else:
+        rates = [r if r is not None else 0 for r in pop["default_rate"]]
+        colors = [C["s1"] if lbl == value else C["muted"] for lbl in pop["labels"]]
+        fig = go.Figure(go.Bar(
+            x=rates, y=pop["labels"], orientation="h", marker_color=colors,
+            hovertemplate="%{y}<br>taux de défaut : %{x:.1%}<extra></extra>",
+        ))
+        fig.add_vline(x=pop["overall_default_rate"], line=dict(color=C["muted"], width=1),
+                      annotation_text="moyenne", annotation_position="top")
+        fig.update_layout(xaxis_title="Taux de défaut observé", xaxis_tickformat=".0%", bargap=0.25,
+                          yaxis=dict(autorange="reversed"), showlegend=False)
+        chart(fig, height=max(320, 32 * len(rates) + 80))
+        st.caption("En bleu : la modalité du client. Modalités classées de la plus à la moins fréquente.")
+
+    with st.expander("Voir les données"):
+        st.dataframe(table, hide_index=True, width="stretch")
+
+
+# --------------------------------------------------------------------------- onglet Simulation
+
+with tab_sim:
+    st.subheader("Simulation : et si la demande changeait ?")
+    st.caption("Modifiez quelques variables du client puis recalculez le score avec l'API (`POST /predict`).")
+    categories = model_info["categories"]
+
+    def number(key: str, title: str, **kwargs) -> float | None:
+        return st.number_input(title, value=features.get(key), key=f"sim_{client_id}_{key}", **kwargs)
+
+    with st.form(f"simulation_{client_id}"):
+        c1, c2, c3 = st.columns(3)
+        with c1:
+            income = number("AMT_INCOME_TOTAL", "Revenu annuel", min_value=0.0, step=1000.0, format="%.0f")
+            credit = number("AMT_CREDIT", "Montant du crédit", min_value=0.0, step=1000.0, format="%.0f")
+            annuity = number("AMT_ANNUITY", "Annuité", min_value=0.0, step=100.0, format="%.0f")
+            goods = number("AMT_GOODS_PRICE", "Prix du bien financé", min_value=0.0, step=1000.0, format="%.0f")
+        with c2:
+            age = st.number_input("Âge (années)", 18, 100, int(round(abs(features["DAYS_BIRTH"]) / 365)),
+                                  key=f"sim_{client_id}_age")
+            children = number("CNT_CHILDREN", "Nombre d'enfants", min_value=0.0, step=1.0, format="%.0f")
+            education_options = categories["NAME_EDUCATION_TYPE"]
+            current = features.get("NAME_EDUCATION_TYPE")
+            education = st.selectbox(
+                "Niveau d'études", education_options,
+                index=education_options.index(current) if current in education_options else 0,
+                key=f"sim_{client_id}_edu",
+            )
+        with c3:
+            ext = {k: number(k, label(k) + " (vide = inconnu)", min_value=0.0, max_value=1.0, step=0.01, format="%.3f")
+                   for k in ("EXT_SOURCE_1", "EXT_SOURCE_2", "EXT_SOURCE_3")}
+        submitted = st.form_submit_button("Recalculer le score", type="primary")
+
+    if submitted:
+        payload = {k: v for k, v in features.items()}
+        payload.update({
+            "AMT_INCOME_TOTAL": income, "AMT_CREDIT": credit, "AMT_ANNUITY": annuity,
+            "AMT_GOODS_PRICE": goods, "DAYS_BIRTH": -age * 365, "CNT_CHILDREN": children,
+            "NAME_EDUCATION_TYPE": education, **ext,
+        })
+        try:
+            simulated = api_post("/predict", {"client_id": client_id, "features": payload})
+        except ApiError as exc:
+            st.error(str(exc))
+        else:
+            s1, s2, s3 = st.columns(3)
+            s1.metric("Score initial", pct(prediction["score"]))
+            s1.caption(f"Décision initiale : {decision_badge(prediction)}")
+            s2.metric("Score simulé", pct(simulated["score"]),
+                      f"{100 * (simulated['score'] - prediction['score']):+.1f} pts", delta_color="inverse")
+            s3.metric("Décision simulée", decision_badge(simulated))
+            for warning in simulated["warnings"]:
+                st.warning(warning)
+
+
+# --------------------------------------------------------------------------- onglet Monitoring
+
+with tab_monitoring:
+    head, refresh = st.columns([4, 1])
+    head.subheader("Suivi des prédictions servies par l'API")
+    refresh.button("🔄 Rafraîchir", width="stretch")
+    summary = api_get("/monitoring/summary")
+
+    if summary["n_predictions"] == 0:
+        st.info("Aucune prédiction journalisée pour l'instant. Pour générer du trafic :")
+        st.code("uv run python scripts/simulate_traffic.py --n 300", language="bash")
+    else:
+        status_icon = {"stable": "✅", "dérive modérée": "⚠️", "dérive forte": "🚨", "insuffisant": "ℹ️"}
+        k1, k2, k3, k4, k5 = st.columns(5)
+        k1.metric("Prédictions servies", fmt_number(summary["n_predictions"]))
+        k2.metric("Taux de refus", pct(summary["refusal_rate"]))
+        k3.metric("Latence médiane", f"{summary['latency_ms']['p50']:.1f} ms")
+        k4.metric("Latence p95", f"{summary['latency_ms']['p95']:.1f} ms")
+        psi = summary["psi"]
+        k5.metric("Dérive du score (PSI)", "—" if psi is None else f"{psi:.3f}")
+        k5.markdown(f"{status_icon[summary['psi_status']]} {summary['psi_status']}")
+        st.caption(
+            "PSI : indice de stabilité de la distribution des scores servis par rapport à la référence "
+            "d'entraînement (< 0.1 stable · 0.1 à 0.25 dérive modérée · > 0.25 dérive forte). "
+            "Il est calculé à partir de 100 prédictions."
+        )
+
+        st.markdown("##### Distribution des scores : production vs référence")
+        hist = summary["score_histogram"]
+        edges = hist["edges"]
+        centers = [(a + b) / 2 for a, b in zip(edges[:-1], edges[1:])]
+        fig = go.Figure()
+        if hist["reference"] is not None:
+            fig.add_bar(x=centers, y=hist["reference"], name="Référence (entraînement)", marker_color=C["muted"],
+                        hovertemplate="score %{x:.0%}<br>%{y:.1%} des clients<extra>Référence</extra>")
+        fig.add_bar(x=centers, y=hist["current"], name="Production (API)", marker_color=C["s1"],
+                    hovertemplate="score %{x:.0%}<br>%{y:.1%} des prédictions<extra>Production</extra>")
+        fig.add_vline(x=THRESHOLD, line=dict(color=C["muted"], width=2),
+                      annotation_text="seuil", annotation_position="top")
+        fig.update_layout(barmode="group", bargap=0.2,
+                          xaxis=dict(title="Probabilité de défaut", tickformat=".0%", range=[0, 1]),
+                          yaxis=dict(title="Part", tickformat=".0%"))
+        chart(fig)
+
+        logs = pd.DataFrame(api_get("/monitoring/predictions", limit=2000))
+        logs["timestamp"] = pd.to_datetime(logs["timestamp"]).dt.tz_convert(LOCAL_TZ)
+        logs["décision"] = logs["refused"].map({1: "Refusé", 0: "Accordé"})
+
+        col_a, col_b = st.columns(2)
+        with col_a:
+            st.markdown("##### Scores dans le temps")
+            fig = go.Figure()
+            for name, color in [("Accordé", GOOD), ("Refusé", CRITICAL)]:
+                part = logs[logs["décision"] == name]
+                fig.add_scatter(
+                    x=part.timestamp, y=part.score, mode="markers", name=f"{'✅' if name == 'Accordé' else '⛔'} {name}",
+                    marker=dict(color=color, size=8, line=dict(width=1, color="rgba(255,255,255,0.8)")),
+                    customdata=part.client_id,
+                    hovertemplate="%{x|%H:%M:%S}<br>client %{customdata}<br>score %{y:.1%}<extra></extra>",
+                )
+            fig.add_hline(y=THRESHOLD, line=dict(color=C["muted"], width=2))
+            fig.update_layout(yaxis=dict(title="Probabilité de défaut", tickformat=".0%", range=[0, 1]))
+            chart(fig)
+        with col_b:
+            st.markdown("##### Latence d'inférence")
+            ordered = logs.sort_values("id")
+            fig = go.Figure(go.Scatter(
+                x=ordered.timestamp, y=ordered.latency_ms, mode="lines", line=dict(color=C["s1"], width=2),
+                hovertemplate="%{x|%H:%M:%S}<br>%{y:.1f} ms<extra></extra>",
+            ))
+            fig.update_layout(yaxis_title="ms", showlegend=False)
+            chart(fig)
+
+        st.markdown("#### Dernières prédictions")
+        st.dataframe(
+            logs[["timestamp", "client_id", "source", "score", "décision", "latency_ms", "n_missing", "model_version"]],
+            hide_index=True, width="stretch", height=300,
+            column_config={
+                "timestamp": st.column_config.DatetimeColumn("horodatage", format="DD/MM HH:mm:ss"),
+                "score": st.column_config.ProgressColumn("score", min_value=0, max_value=1, format="percent"),
+                "latency_ms": st.column_config.NumberColumn("latence (ms)", format="%.1f"),
+                "n_missing": st.column_config.NumberColumn("variables manquantes"),
+            },
+        )
+
+
+# --------------------------------------------------------------------------- onglet Modèle
+
+with tab_model:
+    st.subheader(f"{model_info['model_name']} · version {model_info['model_version']} (@{model_info['alias']})")
+    metrics = model_info["metrics"]
+    a, b, c, d = st.columns(4)
+    a.metric("ROC AUC (CV 5 plis)", f"{metrics.get('valid_auc_oof', float('nan')):.3f}")
+    b.metric("Recall au seuil", pct(metrics.get("recall_at_threshold")))
+    c.metric("Précision au seuil", pct(metrics.get("precision_at_threshold")))
+    d.metric("Écart train / validation", f"{metrics.get('overfit_gap', float('nan')):.3f}")
+    st.caption(
+        f"Run d'évaluation MLflow `{model_info['source_run_id']}` · run d'enregistrement "
+        f"`{model_info['registry_run_id']}` · exporté le {model_info['exported_at']} · "
+        f"{model_info['n_features']} features."
+    )
+
+    st.markdown("##### Importance globale des variables")
+    importance = pd.DataFrame(model_info["global_importance"])
+    importance["libellé"] = importance.feature.map(label)
+    fig = go.Figure(go.Bar(
+        x=importance.importance, y=importance["libellé"], orientation="h", marker_color=C["s1"],
+        hovertemplate="%{y}<br>importance : %{x:.2f}<extra></extra>",
+    ))
+    fig.update_layout(yaxis=dict(autorange="reversed"),
+                      xaxis_title="Importance (PredictionValuesChange)", bargap=0.25, showlegend=False)
+    chart(fig, height=40 * len(importance) + 100)
+
+    col_params, col_metrics = st.columns(2)
+    with col_params:
+        st.markdown("#### Hyperparamètres")
+        st.dataframe(pd.DataFrame(model_info["params"].items(), columns=["paramètre", "valeur"]),
+                     hide_index=True, width="stretch")
+    with col_metrics:
+        st.markdown("#### Métriques MLflow")
+        st.dataframe(pd.DataFrame(metrics.items(), columns=["métrique", "valeur"]),
+                     hide_index=True, width="stretch")
