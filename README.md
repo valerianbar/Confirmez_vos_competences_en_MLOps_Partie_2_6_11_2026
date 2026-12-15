@@ -14,6 +14,8 @@
 ![Docker](https://img.shields.io/badge/Docker-compose-2496ED?logo=docker&logoColor=white)
 ![OpenTelemetry](https://img.shields.io/badge/OpenTelemetry-metrics-425CC7?logo=opentelemetry&logoColor=white)
 ![Prometheus](https://img.shields.io/badge/Prometheus-alertes-E6522C?logo=prometheus&logoColor=white)
+![Grafana Cloud](https://img.shields.io/badge/Grafana%20Cloud-m%C3%A9triques-F46800?logo=grafana&logoColor=white)
+![Render](https://img.shields.io/badge/Render-d%C3%A9ploiement-46E3B7?logo=render&logoColor=white)
 [![CI/CD](https://github.com/valerianbar/Confirmez_vos_competences_en_MLOps_Partie_2_6_11_2026/actions/workflows/ci-cd.yml/badge.svg)](https://github.com/valerianbar/Confirmez_vos_competences_en_MLOps_Partie_2_6_11_2026/actions/workflows/ci-cd.yml)
 
 Projet du parcours **OpenClassrooms — Confirmez vos compétences en MLOps (Partie 2)**.
@@ -23,7 +25,13 @@ de l'analyse exploratoire au **suivi d'expériences (MLflow)**, à l'**optimisat
 des hyperparamètres** et au **choix d'un seuil de décision métier** (partie 1), puis
 la **mise à disposition du modèle** : **API FastAPI** (entrées validées par **Pydantic**),
 **dashboard Streamlit**, **monitoring et dérive des données** (PSI, **OpenTelemetry**,
-**Prometheus**), **images Docker** et **CI/CD GitHub Actions** (partie 2).
+**Prometheus**), **images Docker**, **CI/CD GitHub Actions** et **déploiement sur Render**
+avec télémétrie dans **Grafana Cloud** (partie 2).
+
+- API : https://confirmez-vos-competences-en-mlops.onrender.com/docs
+- Dashboard : https://home-credit-dashboard.onrender.com
+
+(offre gratuite : premier chargement ~1 min si le service dormait)
 
 ---
 
@@ -233,7 +241,8 @@ uv run streamlit run dashboard/app.py      # http://localhost:8501 (l'API doit t
 # avec l'historique Prometheus de docker compose : PROMETHEUS_URL=http://127.0.0.1:9090 uv run streamlit run dashboard/app.py
 ```
 
-Le dashboard n'interroge que l'API (variable `API_URL`, par défaut `http://127.0.0.1:8000`) :
+Le dashboard interroge l'API (variable `API_URL`, par défaut `http://127.0.0.1:8000`) et, pour
+l'historique des métriques, Prometheus (`PROMETHEUS_URL`, facultatif) :
 
 - **Client** : probabilité de défaut, décision par rapport au seuil, profil, et explication
   SHAP (les variables qui augmentent ou diminuent le risque).
@@ -241,7 +250,7 @@ Le dashboard n'interroge que l'API (variable `API_URL`, par défaut `http://127.
 - **Simulation** : modifier revenu, crédit, âge, scores externes… et recalculer le score.
 - **Monitoring** : prédictions servies, taux de refus, latence, **dérive du score et des
   variables d'entrée (PSI)** par rapport à la référence d'entraînement, et historique des
-  métriques lu dans Prometheus (voir [Dérive et observabilité](#-dérive-et-observabilité-opentelemetry)).
+  métriques lu dans Prometheus, local ou Grafana Cloud (voir [Dérive et observabilité](#-dérive-et-observabilité-opentelemetry)).
 - **Modèle** : version, métriques MLflow, importance globale des variables.
 
 > **Port 8000 déjà occupé ?** (par exemple par un conteneur Docker : `docker ps`, `lsof -i :8000`)
@@ -263,9 +272,13 @@ uv run python scripts/simulate_traffic.py --n 300 --drift 0.4 --delay 0.25   # s
 ## 🌊 Dérive et observabilité (OpenTelemetry)
 
 ```
+En local (docker compose) :
 API FastAPI ──OTLP/HTTP──► OpenTelemetry Collector ──► Prometheus ──► Dashboard Streamlit (historique)
    │  métriques métier + HTTP                               └──► alertes de dérive (/alerts)
    └──► journal SQLite (variables suivies) ──► PSI par variable ──► Dashboard (instantané)
+
+En ligne (Render) :
+API FastAPI ──OTLP/HTTP──► Grafana Cloud (Prometheus hébergé) ──PromQL──► Dashboard Streamlit (historique)
 ```
 
 **Dérive des données** ([`api/drift.py`](api/drift.py)) : l'API journalise les **20 variables les
@@ -282,10 +295,14 @@ calcule le **PSI** de chacune entre la référence d'entraînement (`reference.p
 Lecture : < 0,1 stable · 0,1 à 0,25 dérive modérée · > 0,25 dérive forte. Sous ~500 prédictions,
 le bruit d'échantillonnage peut à lui seul atteindre 0,1. Même sans dérive simulée, les clients
 de `application_test` diffèrent de l'entraînement sur `NAME_CONTRACT_TYPE` (≈ 1 % de crédits
-renouvelables contre 9,5 %, PSI ≈ 0,2) : c'est une vraie dérive du jeu de test.
+renouvelables contre 9,9 % dans la référence, PSI ≈ 0,22) : c'est une vraie dérive du jeu de test.
+Sur Render, l'échantillon de démonstration en compte encore moins (0,5 %) : le PSI de cette
+variable y dépasse souvent 0,25, alors que celui du score reste sous 0,1.
 
 **OpenTelemetry** ([`api/telemetry.py`](api/telemetry.py)) : l'API publie ses métriques en OTLP
-vers un **OpenTelemetry Collector**, qui les expose à **Prometheus** :
+vers un **OpenTelemetry Collector**, qui les expose à **Prometheus** (en local), ou directement
+vers **Grafana Cloud** (sur Render, voir [Déploiement](#️-déploiement-render)). Les noms Prometheus
+sont les mêmes dans les deux cas :
 
 | Métrique OpenTelemetry | Nom Prometheus | Contenu |
 |---|---|---|
@@ -302,8 +319,8 @@ vers un **OpenTelemetry Collector**, qui les expose à **Prometheus** :
 | `process.memory.usage` | `process_memory_usage_bytes` | mémoire physique (RSS) |
 | `process.thread.count` | `process_thread_count` | nombre de threads |
 
-L'export n'est actif que si `OTEL_EXPORTER_OTLP_ENDPOINT` est défini (c'est le cas dans
-`docker compose`) : en local, en test et en CI, les métriques ne font rien. Les métriques HTTP
+L'export n'est actif que si `OTEL_EXPORTER_OTLP_ENDPOINT` est défini (`docker compose` : vers le
+Collector ; Render : vers Grafana Cloud) : lancée seule, en test et en CI, l'API n'exporte rien. Les métriques HTTP
 viennent de l'instrumentation OpenTelemetry **native** de FastAPI (`FastAPI(telemetry=...)`), et
 la consommation CPU / mémoire de l'instrumentation standard `opentelemetry-instrumentation-system-metrics`
 (psutil), limitée au processus de l'API. Pas de métrique GPU : CatBoost prédit sur CPU, et Docker
@@ -316,14 +333,16 @@ sum(rate(process_cpu_time_seconds_total[1m])) / sum(rate(scoring_predictions_tot
 
 **Alertes** ([`observability/alerts.yml`](observability/alerts.yml)) : `DeriveForteVariable`
 (PSI > 0,25 pendant 5 min), `DeriveDuScore` et `DeriveModereeVariable`, visibles sur
-http://127.0.0.1:9090/alerts.
+http://127.0.0.1:9090/alerts. Elles ne tournent que dans le Prometheus local : pas encore
+d'alerte dans Grafana Cloud.
 
 **Dashboard** (onglet Monitoring) : nombre de variables stables / en dérive, **PSI par variable**,
 **distribution référence vs production** d'une variable au choix, et historique Prometheus :
 **PSI dans le temps** (score + 3 variables), **prédictions par minute** par décision et
 **latence p95**, **CPU et mémoire de l'API** (avec le coût CPU d'une prédiction) et temps
-d'exécution par fonction. Sans Prometheus configuré (`PROMETHEUS_URL` absent, ex. Render), cette dernière partie affiche un
-message et le reste du dashboard fonctionne.
+d'exécution par fonction. Sans Prometheus configuré (`PROMETHEUS_URL` absent), cette dernière
+partie affiche un message et le reste du dashboard fonctionne ; si Prometheus est injoignable ou
+refuse les identifiants, le message dit quelle variable vérifier.
 
 ### Temps d'exécution de chaque fonction
 
@@ -332,7 +351,7 @@ Deux niveaux complémentaires :
 | | En continu (production) | Ponctuel (profilage) |
 |---|---|---|
 | Outil | décorateur `@timed` ([`api/timing.py`](api/timing.py)) → OpenTelemetry → Prometheus | cProfile ([`scripts/profile_inference.py`](scripts/profile_inference.py)) |
-| Fonctions | les 17 fonctions clés de l'API (préprocessing, CatBoost, SHAP, journal, dérive…) | **toutes** les fonctions appelées, y compris pandas, CatBoost et Pydantic |
+| Fonctions | les 15 fonctions clés de l'API (préprocessing, CatBoost, SHAP, journal, dérive…) | **toutes** les fonctions appelées, y compris pandas, CatBoost et Pydantic |
 | Coût | ~1 µs par appel | ralentit fortement l'exécution (×2 environ) : jamais dans l'API |
 | Où le lire | dashboard (Monitoring → *Temps d'exécution par fonction*) et PromQL | terminal, ou `uvx snakeviz logs/profile_inference.prof` |
 
@@ -430,11 +449,15 @@ L'API et le dashboard sont déployés sur [Render](https://render.com) : deux *W
 construits depuis ce dépôt, redéployés automatiquement à chaque push sur `main`.
 
 - API : https://confirmez-vos-competences-en-mlops.onrender.com/docs
+- Dashboard : https://home-credit-dashboard.onrender.com
 
 | Service | Dockerfile Path | Health Check Path | Variables d'environnement |
 |---|---|---|---|
-| API | `./Dockerfile` | `/health` | `PORT=8000` |
-| Dashboard | `dashboard/Dockerfile` (contexte `.`) | `/_stcore/health` | `PORT=8501`, `API_URL=<adresse de l'API>` |
+| API | `./Dockerfile` | `/health` | `PORT=8000` (+ télémétrie, voir plus bas) |
+| Dashboard | `dashboard/Dockerfile` (contexte `.`) | `/_stcore/health` | `PORT=8501`, `API_URL=<adresse de l'API>` (+ historique, voir plus bas) |
+
+Un push sur `main` redéploie le code ; un changement de variable d'environnement ne s'applique
+qu'avec **Save and deploy** dans Render.
 
 **Données.** La base complète n'est pas versionnée : l'API déployée sert l'**échantillon de
 démonstration** versionné dans [`artifacts/demo/`](artifacts/demo/) (2 000 clients, dont le
@@ -456,8 +479,9 @@ journal des prédictions (monitoring, dérive) repart de zéro à chaque redépl
 
 **Télémétrie : Grafana Cloud.** Pas de Collector ni de Prometheus sur Render : l'API envoie ses
 métriques OpenTelemetry directement à [Grafana Cloud](https://grafana.com/products/cloud/)
-(Prometheus hébergé, OTLP/HTTP), où se trouvent les tableaux de bord et les alertes. Le dashboard
-Streamlit relit le même historique avec un jeton en lecture. Les jetons ne sont que dans les
+(Prometheus hébergé, OTLP/HTTP), où elles se consultent dans *Explore*. Le dashboard Streamlit
+relit le même historique avec un jeton en lecture. Deux jetons distincts : l'un en écriture pour
+l'API, l'autre en lecture pour le dashboard. Les jetons ne sont que dans les
 variables Render, jamais dans le dépôt ; seules des métriques agrégées partent (aucune donnée client).
 
 | Service | Variable | Valeur |
@@ -467,8 +491,8 @@ variables Render, jamais dans le dépôt ; seules des métriques agrégées part
 | API | `OTEL_EXPORTER_OTLP_HEADERS` | `Authorization=Basic <…>` (jeton `metrics:write`, généré sur la même page) |
 | API | `OTEL_SERVICE_NAME`, `OTEL_METRIC_EXPORT_INTERVAL` | `scoring-api`, `15000` |
 | Dashboard | `PROMETHEUS_URL` | `https://prometheus-prod-<…>.grafana.net/api/prom` (grafana.com → stack → *Prometheus* → *Details*, sans `/push` ; pas l'adresse `.internal.grafana.net` de la source de données) |
-| Dashboard | `PROMETHEUS_USER` | identifiant (*User*) de l'instance Prometheus, affiché sur la même page |
-| Dashboard | `PROMETHEUS_TOKEN` | jeton avec le droit `metrics:read` (*Access Policies*) |
+| Dashboard | `PROMETHEUS_USER` | identifiant (*User*) de l'instance Prometheus, affiché sur la même page (différent de l'identifiant de stack utilisé par l'OTLP) |
+| Dashboard | `PROMETHEUS_TOKEN` | jeton `glc_…` d'une *access policy* dédiée avec le seul droit `metrics:read` (le jeton de l'API, en écriture, est refusé : *invalid scope*) |
 | Dashboard | `GRAFANA_URL` (facultatif) | `https://<stack>.grafana.net`, lien affiché sous les graphes |
 
 Sans ces variables, l'API désactive sa télémétrie et le dashboard affiche « Historique non
@@ -575,7 +599,9 @@ l'API et le dashboard (voir plus haut).
 - [x] Validation des entrées et des réponses avec Pydantic
 - [x] Conteneurisation (Docker, docker compose) et CI/CD (GitHub Actions → GHCR)
 - [x] Déploiement cloud (Render) avec échantillon de démonstration embarqué
-- [ ] Notification des alertes (Alertmanager → e-mail / Slack) et traces (Jaeger / Tempo)
+- [x] Télémétrie en ligne : métriques de l'API dans Grafana Cloud, historique dans le dashboard déployé
+- [ ] Alertes de dérive dans Grafana Cloud et notification (e-mail / Slack)
+- [ ] Traces (OpenTelemetry → Tempo)
 
 ## 👤 Auteur
 
