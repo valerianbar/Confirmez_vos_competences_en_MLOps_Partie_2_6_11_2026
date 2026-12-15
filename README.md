@@ -366,7 +366,7 @@ uv run python scripts/simulate_traffic.py --n 350 --drift 0.4 --delay 0.25  # d�
 uv run pytest
 ```
 
-72 tests :
+77 tests :
 
 - `test_preprocessing.py` : préprocessing identique au notebook, non-régression des prédictions ;
 - `test_schemas.py` : schéma Pydantic aligné sur le modèle, cas valides et invalides
@@ -379,7 +379,11 @@ uv run pytest
 - `test_telemetry.py` : métriques OpenTelemetry lues en mémoire (`InMemoryMetricReader`),
   export désactivé sans Collector, temps d'exécution par fonction (`@timed`), CPU et mémoire du
   processus ;
-- `test_profiling.py` : le script cProfile voit chaque étape d'une prédiction.
+- `test_profiling.py` : le script cProfile voit chaque étape d'une prédiction ;
+- `test_demo_data.py` : repli sur l'échantillon de démonstration, échantillon cohérent avec le
+  modèle exporté (scores de la référence) ;
+- `test_dashboard.py` : dashboard Streamlit (`AppTest`) face à une vraie API, avec et sans base
+  clients, identifiant inconnu (aucun plantage, Monitoring et Modèle restent affichés).
 
 ## 🐳 Docker
 
@@ -388,7 +392,7 @@ avec un utilisateur non root et dotées d'un `HEALTHCHECK` :
 
 | Image | Dockerfile | Contenu |
 |---|---|---|
-| API | [`Dockerfile`](Dockerfile) | `api/` + `artifacts/model/` + dépendances de l'API uniquement (sans MLflow, Streamlit ni notebook) |
+| API | [`Dockerfile`](Dockerfile) | `api/` + `artifacts/model/` + échantillon `artifacts/demo/` + dépendances de l'API uniquement (sans MLflow, Streamlit ni notebook) |
 | Dashboard | [`dashboard/Dockerfile`](dashboard/Dockerfile) | `dashboard/app.py` + groupe `dashboard` (sans le modèle : il interroge l'API) |
 
 Tout lancer (après `scripts/export_model.py`, pour les données clients) :
@@ -401,12 +405,13 @@ docker compose up --build
 `docker compose` démarre aussi l'**OpenTelemetry Collector** et **Prometheus** (configurations
 dans [`observability/`](observability/)).
 
-Les fichiers `artifacts/*.parquet` ne sont pas dans l'image : `docker compose` les monte en
-lecture seule, et le journal des prédictions est conservé dans un volume. Sans ces fichiers,
-l'API démarre quand même (`POST /predict` fonctionne, les routes `/clients` renvoient 503).
+La base complète (`artifacts/*.parquet`) n'est pas dans l'image : `docker compose` la monte en
+lecture seule, et le journal des prédictions est conservé dans un volume. L'image embarque à la
+place un **échantillon de démonstration** (`artifacts/demo/`, 2 000 clients), utilisé
+automatiquement quand la base complète n'est pas montée : c'est le cas sur Render.
 Ports modifiables : `API_PORT=8001 DASHBOARD_PORT=8502 PROMETHEUS_PORT=9091 docker compose up`.
 
-Image de l'API seule, puis test de fumée (santé, prédiction, rejet 422) :
+Image de l'API seule, puis test de fumée (santé, base clients, prédiction, rejet 422) :
 
 ```bash
 docker build -t home-credit-scoring-api .
@@ -417,13 +422,46 @@ scripts/smoke_test.sh http://127.0.0.1:8000
 > L'image de l'API pèse ~1,5 Go, surtout à cause de CatBoost et des dépendances qu'il impose
 > (scipy, matplotlib, plotly). Exporter le modèle en ONNX permettrait de l'alléger.
 
+## ☁️ Déploiement (Render)
+
+L'API et le dashboard sont déployés sur [Render](https://render.com) : deux *Web Services* Docker
+construits depuis ce dépôt, redéployés automatiquement à chaque push sur `main`.
+
+- API : https://confirmez-vos-competences-en-mlops.onrender.com/docs
+
+| Service | Dockerfile Path | Health Check Path | Variables d'environnement |
+|---|---|---|---|
+| API | `./Dockerfile` | `/health` | `PORT=8000` |
+| Dashboard | `dashboard/Dockerfile` (contexte `.`) | `/_stcore/health` | `PORT=8501`, `API_URL=<adresse de l'API>` |
+
+**Données.** La base complète n'est pas versionnée : l'API déployée sert l'**échantillon de
+démonstration** versionné dans [`artifacts/demo/`](artifacts/demo/) (2 000 clients, dont le
+100001, et 5 000 lignes de référence pour la dérive, ~1 Mo). Il est tiré au hasard (graine fixe)
+par [`scripts/make_demo_data.py`](scripts/make_demo_data.py), relancé par `export_model.py` à
+chaque export pour que les scores de la référence suivent le modèle ; un test le vérifie.
+
+**Offre gratuite** (0,1 CPU, 512 Mo), mesurée en local avec les mêmes limites
+(`docker run --cpus=0.1 --memory=512m`) :
+
+| | API | Dashboard |
+|---|---|---|
+| Mémoire | ~175 Mio (contre ~450 Mio avec les 48 744 clients) | ~125 Mio |
+| Démarrage | ~40 s | ~30 s |
+| Latence | ~0,3 s par prédiction, ~1,2 s avec l'explication SHAP | |
+
+Le service s'endort après 15 min sans trafic (réveil : ~1 min) et son disque est temporaire : le
+journal des prédictions (monitoring, dérive) repart de zéro à chaque redéploiement. Pas de
+Collector ni de Prometheus sur Render : la télémétrie se désactive d'elle-même et le dashboard
+affiche « Historique indisponible » pour cette partie.
+
 ## 🔁 CI/CD (GitHub Actions)
 
 Le workflow [`.github/workflows/ci-cd.yml`](.github/workflows/ci-cd.yml) s'exécute à chaque
 push et pull request :
 
-1. **Tests** : `uv sync --frozen` (dépendances de l'API + pytest) puis `pytest`.
-2. **Image API** : build Docker, démarrage du conteneur et [`scripts/smoke_test.sh`](scripts/smoke_test.sh).
+1. **Tests** : `uv sync --frozen` (dépendances de l'API et du dashboard + pytest) puis `pytest`.
+2. **Image API** : build Docker, démarrage du conteneur et [`scripts/smoke_test.sh`](scripts/smoke_test.sh)
+   (dont la base clients embarquée : sans elle, le dashboard déployé serait inutilisable).
 3. **Image dashboard** : build Docker et vérification que Streamlit démarre.
 
 Les images ne sont construites que si les tests passent. Sur un **push sur `main`**, elles sont
@@ -450,11 +488,13 @@ tags `latest` et `sha-<commit>`), sans secret à configurer (`GITHUB_TOKEN`).
 │   └── Dockerfile                            # image du dashboard
 ├── scripts/
 │   ├── export_model.py                       # registry MLflow (@champion) -> artifacts/
+│   ├── make_demo_data.py                     # échantillon de démonstration -> artifacts/demo/
 │   ├── simulate_traffic.py                   # génère du trafic pour le monitoring
 │   ├── profile_inference.py                  # profilage cProfile d'une prédiction
 │   └── smoke_test.sh                         # test de fumée d'une API déployée
 ├── artifacts/model/                          # modèle exporté + metadata.json (versionnés)
 ├── artifacts/*.parquet                       # clients + référence (générés, non versionnés)
+├── artifacts/demo/                           # échantillon de démonstration (versionné, image Docker)
 ├── tests/                                    # pytest (+ fixtures)
 ├── Dockerfile · .dockerignore                # image de l'API
 ├── docker-compose.yml                        # API + dashboard + Collector + Prometheus
@@ -512,6 +552,7 @@ l'API et le dashboard (voir plus haut).
 - [x] Observabilité OpenTelemetry (Collector → Prometheus) et historique dans le dashboard
 - [x] Validation des entrées et des réponses avec Pydantic
 - [x] Conteneurisation (Docker, docker compose) et CI/CD (GitHub Actions → GHCR)
+- [x] Déploiement cloud (Render) avec échantillon de démonstration embarqué
 - [ ] Notification des alertes (Alertmanager → e-mail / Slack) et traces (Jaeger / Tempo)
 
 ## 👤 Auteur

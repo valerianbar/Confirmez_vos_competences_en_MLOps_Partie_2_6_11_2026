@@ -22,6 +22,7 @@ catboost_info/
 
 # Données exportées pour l'API (régénérées par scripts/export_model.py)
 artifacts/*.parquet
+# artifacts/demo/*.parquet (échantillon de démonstration, ~1 Mo) est versionné : image Docker / Render
 
 # Journal des prédictions de l'API
 logs/

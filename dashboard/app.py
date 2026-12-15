@@ -364,23 +364,44 @@ with st.sidebar:
         f"Modèle **{health['model_name']}** v{health['model_version']} "
         f"(@{model_info['alias']}) · seuil métier **{pct(THRESHOLD, 0)}**"
     )
-    st.success(f"API connectée · {fmt_number(health['clients_loaded'])} clients", icon="✅")
-
-    if "client_id" not in st.session_state:
-        st.session_state.client_id = 100001
-    if st.button("🎲 Client au hasard", width="stretch"):
-        st.session_state.client_id = api_get("/clients", limit=1, random=True)["ids"][0]
-    client_id = int(st.number_input("Identifiant client (SK_ID_CURR)", step=1, key="client_id"))
+    if health["clients_loaded"] > 0:
+        st.success(f"API connectée · {fmt_number(health['clients_loaded'])} clients", icon="✅")
+        if "client_id" not in st.session_state:
+            st.session_state.client_id = api_get("/clients", limit=1)["ids"][0]  # premier client de la base
+        if st.button("🎲 Client au hasard", width="stretch"):
+            st.session_state.client_id = api_get("/clients", limit=1, random=True)["ids"][0]
+        client_id: int | None = int(st.number_input("Identifiant client (SK_ID_CURR)", step=1, key="client_id"))
+    else:
+        st.warning("API connectée · base clients absente", icon="⚠️")
+        client_id = None
     st.caption(f"API : `{API_URL}` · [documentation]({API_URL}/docs)")
 
-try:
-    client = get_client(client_id)
-except ApiError as exc:
-    st.error(f"Client {client_id} : {exc}")
-    st.stop()
+# Client sélectionné. S'il manque (base non chargée par l'API, identifiant inconnu), seuls les onglets
+# Client, Comparaison et Simulation le signalent : Monitoring et Modèle restent utilisables.
+client: dict | None = None
+prediction: dict | None = None
+client_problem = ""
+if client_id is not None:
+    try:
+        client = get_client(client_id)
+        prediction = get_prediction(client_id)
+    except ApiError as exc:
+        client_problem = f"Client {client_id} : {exc}"
+features: dict = client["features"] if client else {}
 
-features: dict = client["features"]
-prediction = get_prediction(client_id)
+
+def client_unavailable() -> None:
+    """Contenu des onglets qui ont besoin d'un client, quand aucun n'est disponible."""
+    if client_problem:
+        st.error(client_problem)
+        return
+    st.info(
+        "L'API n'a chargé aucune base clients : ni la base complète (`scripts/export_model.py`), ni "
+        "l'échantillon de démonstration `artifacts/demo/`. Cet onglet a besoin d'un client ; les onglets "
+        "**Monitoring** et **Modèle** restent disponibles, et l'API score toujours les demandes saisies "
+        f"manuellement ([`POST /predict`]({API_URL}/docs)).",
+        title="Base clients absente",
+    )
 
 tab_client, tab_compare, tab_sim, tab_monitoring, tab_model = st.tabs(
     ["🔎 Client", "👥 Comparaison", "🧪 Simulation", "📈 Monitoring", "ℹ️ Modèle"]
@@ -414,169 +435,178 @@ def score_bullet(score: float, refused: bool) -> go.Figure:
 # --------------------------------------------------------------------------- onglet Client
 
 with tab_client:
-    st.subheader(f"Client {client_id}")
-    m1, m2, m3, m4 = st.columns(4)
-    m1.metric("Probabilité de défaut", pct(prediction["score"]))
-    m2.metric("Seuil métier", pct(THRESHOLD, 0))
-    m3.metric("Décision", decision_badge(prediction))
-    gap = prediction["score"] - THRESHOLD
-    m4.metric("Écart au seuil", f"{100 * gap:+.1f} pts")
-    st.plotly_chart(score_bullet(prediction["score"], prediction["refused"]), width="stretch",
-                    config={"displayModeBar": False})
-    st.caption(
-        "Le crédit est refusé quand la probabilité de défaut atteint le seuil métier "
-        f"({pct(THRESHOLD, 0)}). Le seuil minimise le coût total : un défaut non détecté coûte "
-        "10 fois plus cher qu'un bon client refusé. Le modèle est entraîné avec des classes "
-        "rééquilibrées : la probabilité est un score de risque relatif, pas un taux de défaut réel."
-    )
-
-    col_profile, col_shap = st.columns([2, 3], gap="large")
-    with col_profile:
-        st.markdown("#### Profil")
-        rows = [{"Variable": label(f), "Valeur": fmt_value(f, features.get(f))} for f in PROFILE_FEATURES]
-        income, annuity = features.get("AMT_INCOME_TOTAL"), features.get("AMT_ANNUITY")
-        if income and annuity:
-            rows.insert(11, {"Variable": "Taux d'effort (annuité / revenu)", "Valeur": pct(annuity / income)})
-        st.dataframe(pd.DataFrame(rows), hide_index=True, width="stretch", height=640)
-
-    with col_shap:
-        st.markdown("#### Pourquoi ce score ?")
-        top = st.slider("Nombre de variables affichées", 5, 20, 10, key="shap_top")
-        explanation = get_explanation(client_id, top)
-        contrib = pd.DataFrame(explanation["contributions"])
-        contrib["libellé"] = [f"{label(f)} = {fmt_value(f, v)}" for f, v in zip(contrib.feature, contrib.value)]
-        contrib = pd.concat(
-            [contrib, pd.DataFrame([{"libellé": "Autres variables", "contribution": explanation["others"]}])],
-            ignore_index=True,
-        ).iloc[::-1]
-
-        fig = go.Figure()
-        for positive, name, color in [(True, "Augmente le risque", C["up"]), (False, "Diminue le risque", C["down"])]:
-            part = contrib[(contrib.contribution > 0) == positive]
-            fig.add_bar(
-                x=part.contribution, y=part["libellé"], orientation="h", name=name, marker_color=color,
-                hovertemplate="%{y}<br>contribution : %{x:+.3f}<extra></extra>",
-            )
-        fig.update_layout(barmode="relative", bargap=0.25,
-                          xaxis_title="Contribution au score (log-odds, valeurs SHAP)",
-                          yaxis=dict(categoryorder="array", categoryarray=list(contrib["libellé"])))
-        chart(fig, height=max(360, 34 * len(contrib) + 80))
+    if client is None:
+        client_unavailable()
+    else:
+        st.subheader(f"Client {client_id}")
+        m1, m2, m3, m4 = st.columns(4)
+        m1.metric("Probabilité de défaut", pct(prediction["score"]))
+        m2.metric("Seuil métier", pct(THRESHOLD, 0))
+        m3.metric("Décision", decision_badge(prediction))
+        gap = prediction["score"] - THRESHOLD
+        m4.metric("Écart au seuil", f"{100 * gap:+.1f} pts")
+        st.plotly_chart(score_bullet(prediction["score"], prediction["refused"]), width="stretch",
+                        config={"displayModeBar": False})
         st.caption(
-            "Chaque barre indique de combien une variable du client déplace son score par rapport "
-            "au client moyen. Les variables catégorielles sont regroupées (somme de leurs modalités)."
+            "Le crédit est refusé quand la probabilité de défaut atteint le seuil métier "
+            f"({pct(THRESHOLD, 0)}). Le seuil minimise le coût total : un défaut non détecté coûte "
+            "10 fois plus cher qu'un bon client refusé. Le modèle est entraîné avec des classes "
+            "rééquilibrées : la probabilité est un score de risque relatif, pas un taux de défaut réel."
         )
-        with st.expander("Voir les données"):
-            st.dataframe(contrib.iloc[::-1][["libellé", "contribution"]], hide_index=True, width="stretch")
+
+        col_profile, col_shap = st.columns([2, 3], gap="large")
+        with col_profile:
+            st.markdown("#### Profil")
+            rows = [{"Variable": label(f), "Valeur": fmt_value(f, features.get(f))} for f in PROFILE_FEATURES]
+            income, annuity = features.get("AMT_INCOME_TOTAL"), features.get("AMT_ANNUITY")
+            if income and annuity:
+                rows.insert(11, {"Variable": "Taux d'effort (annuité / revenu)", "Valeur": pct(annuity / income)})
+            st.dataframe(pd.DataFrame(rows), hide_index=True, width="stretch", height=640)
+
+        with col_shap:
+            st.markdown("#### Pourquoi ce score ?")
+            top = st.slider("Nombre de variables affichées", 5, 20, 10, key="shap_top")
+            explanation = get_explanation(client_id, top)
+            contrib = pd.DataFrame(explanation["contributions"])
+            contrib["libellé"] = [f"{label(f)} = {fmt_value(f, v)}" for f, v in zip(contrib.feature, contrib.value)]
+            contrib = pd.concat(
+                [contrib, pd.DataFrame([{"libellé": "Autres variables", "contribution": explanation["others"]}])],
+                ignore_index=True,
+            ).iloc[::-1]
+
+            fig = go.Figure()
+            for positive, name, color in [(True, "Augmente le risque", C["up"]), (False, "Diminue le risque", C["down"])]:
+                part = contrib[(contrib.contribution > 0) == positive]
+                fig.add_bar(
+                    x=part.contribution, y=part["libellé"], orientation="h", name=name, marker_color=color,
+                    hovertemplate="%{y}<br>contribution : %{x:+.3f}<extra></extra>",
+                )
+            fig.update_layout(barmode="relative", bargap=0.25,
+                              xaxis_title="Contribution au score (log-odds, valeurs SHAP)",
+                              yaxis=dict(categoryorder="array", categoryarray=list(contrib["libellé"])))
+            chart(fig, height=max(360, 34 * len(contrib) + 80))
+            st.caption(
+                "Chaque barre indique de combien une variable du client déplace son score par rapport "
+                "au client moyen. Les variables catégorielles sont regroupées (somme de leurs modalités)."
+            )
+            with st.expander("Voir les données"):
+                st.dataframe(contrib.iloc[::-1][["libellé", "contribution"]], hide_index=True, width="stretch")
 
 
 # --------------------------------------------------------------------------- onglet Comparaison
 
 with tab_compare:
-    st.subheader("Le client face à la population de référence")
-    feature = st.selectbox("Variable", COMPARE_FEATURES, format_func=label)
-    pop = get_population(feature)
-    value = features.get(feature)
-    st.caption(
-        f"Échantillon de {fmt_number(pop['n_reference'])} clients de l'entraînement "
-        f"(taux de défaut moyen {pct(pop['overall_default_rate'])}). "
-        f"Valeur du client : **{fmt_value(feature, value)}**."
-    )
-
-    table = pd.DataFrame({
-        "Classe": pop["labels"],
-        "Part des clients remboursés": pop["repaid_share"],
-        "Part des clients en défaut": pop["default_share"],
-        "Taux de défaut": pop["default_rate"],
-    })
-
-    if pop["kind"] == "numeric":
-        factor, unit = display_scale(feature)
-        x = [float(v) * factor for v in pop["labels"]]
-        fig = go.Figure()
-        for name, shares, color in [("Remboursé", pop["repaid_share"], C["s1"]),
-                                    ("Défaut", pop["default_share"], C["s2"])]:
-            fig.add_scatter(x=x, y=shares, name=name, mode="lines", line=dict(color=color, width=2),
-                            hovertemplate=f"{name}<br>%{{x:.3g}} {unit}<br>%{{y:.1%}} des clients<extra></extra>")
-            peak = max(range(len(shares)), key=shares.__getitem__)
-            fig.add_annotation(x=x[peak], y=shares[peak], text=name, showarrow=False, yshift=12,
-                               font=dict(color=color))
-        if value is not None and not (feature == "DAYS_EMPLOYED" and value == DAYS_EMPLOYED_ANOMALY):
-            fig.add_vline(x=float(value) * factor, line=dict(color=C["muted"], width=2),
-                          annotation_text="Client", annotation_position="top")
-        fig.update_layout(xaxis_title=f"{label(feature)} {f'({unit})' if unit else ''}",
-                          yaxis_title="Part des clients", yaxis_tickformat=".0%")
-        chart(fig, height=420)
+    if client is None:
+        client_unavailable()
     else:
-        rates = [r if r is not None else 0 for r in pop["default_rate"]]
-        colors = [C["s1"] if lbl == value else C["muted"] for lbl in pop["labels"]]
-        fig = go.Figure(go.Bar(
-            x=rates, y=pop["labels"], orientation="h", marker_color=colors,
-            hovertemplate="%{y}<br>taux de défaut : %{x:.1%}<extra></extra>",
-        ))
-        fig.add_vline(x=pop["overall_default_rate"], line=dict(color=C["muted"], width=1),
-                      annotation_text="moyenne", annotation_position="top")
-        fig.update_layout(xaxis_title="Taux de défaut observé", xaxis_tickformat=".0%", bargap=0.25,
-                          yaxis=dict(autorange="reversed"), showlegend=False)
-        chart(fig, height=max(320, 32 * len(rates) + 80))
-        st.caption("En bleu : la modalité du client. Modalités classées de la plus à la moins fréquente.")
+        st.subheader("Le client face à la population de référence")
+        feature = st.selectbox("Variable", COMPARE_FEATURES, format_func=label)
+        pop = get_population(feature)
+        value = features.get(feature)
+        st.caption(
+            f"Échantillon de {fmt_number(pop['n_reference'])} clients de l'entraînement "
+            f"(taux de défaut moyen {pct(pop['overall_default_rate'])}). "
+            f"Valeur du client : **{fmt_value(feature, value)}**."
+        )
 
-    with st.expander("Voir les données"):
-        st.dataframe(table, hide_index=True, width="stretch")
+        table = pd.DataFrame({
+            "Classe": pop["labels"],
+            "Part des clients remboursés": pop["repaid_share"],
+            "Part des clients en défaut": pop["default_share"],
+            "Taux de défaut": pop["default_rate"],
+        })
+
+        if pop["kind"] == "numeric":
+            factor, unit = display_scale(feature)
+            x = [float(v) * factor for v in pop["labels"]]
+            fig = go.Figure()
+            for name, shares, color in [("Remboursé", pop["repaid_share"], C["s1"]),
+                                        ("Défaut", pop["default_share"], C["s2"])]:
+                fig.add_scatter(x=x, y=shares, name=name, mode="lines", line=dict(color=color, width=2),
+                                hovertemplate=f"{name}<br>%{{x:.3g}} {unit}<br>%{{y:.1%}} des clients<extra></extra>")
+                peak = max(range(len(shares)), key=shares.__getitem__)
+                fig.add_annotation(x=x[peak], y=shares[peak], text=name, showarrow=False, yshift=12,
+                                   font=dict(color=color))
+            if value is not None and not (feature == "DAYS_EMPLOYED" and value == DAYS_EMPLOYED_ANOMALY):
+                fig.add_vline(x=float(value) * factor, line=dict(color=C["muted"], width=2),
+                              annotation_text="Client", annotation_position="top")
+            fig.update_layout(xaxis_title=f"{label(feature)} {f'({unit})' if unit else ''}",
+                              yaxis_title="Part des clients", yaxis_tickformat=".0%")
+            chart(fig, height=420)
+        else:
+            rates = [r if r is not None else 0 for r in pop["default_rate"]]
+            colors = [C["s1"] if lbl == value else C["muted"] for lbl in pop["labels"]]
+            fig = go.Figure(go.Bar(
+                x=rates, y=pop["labels"], orientation="h", marker_color=colors,
+                hovertemplate="%{y}<br>taux de défaut : %{x:.1%}<extra></extra>",
+            ))
+            fig.add_vline(x=pop["overall_default_rate"], line=dict(color=C["muted"], width=1),
+                          annotation_text="moyenne", annotation_position="top")
+            fig.update_layout(xaxis_title="Taux de défaut observé", xaxis_tickformat=".0%", bargap=0.25,
+                              yaxis=dict(autorange="reversed"), showlegend=False)
+            chart(fig, height=max(320, 32 * len(rates) + 80))
+            st.caption("En bleu : la modalité du client. Modalités classées de la plus à la moins fréquente.")
+
+        with st.expander("Voir les données"):
+            st.dataframe(table, hide_index=True, width="stretch")
 
 
 # --------------------------------------------------------------------------- onglet Simulation
 
 with tab_sim:
-    st.subheader("Simulation : et si la demande changeait ?")
-    st.caption("Modifiez quelques variables du client puis recalculez le score avec l'API (`POST /predict`).")
-    categories = model_info["categories"]
+    if client is None:
+        client_unavailable()
+    else:
+        st.subheader("Simulation : et si la demande changeait ?")
+        st.caption("Modifiez quelques variables du client puis recalculez le score avec l'API (`POST /predict`).")
+        categories = model_info["categories"]
 
-    def number(key: str, title: str, **kwargs) -> float | None:
-        return st.number_input(title, value=features.get(key), key=f"sim_{client_id}_{key}", **kwargs)
+        def number(key: str, title: str, **kwargs) -> float | None:
+            return st.number_input(title, value=features.get(key), key=f"sim_{client_id}_{key}", **kwargs)
 
-    with st.form(f"simulation_{client_id}"):
-        c1, c2, c3 = st.columns(3)
-        with c1:
-            income = number("AMT_INCOME_TOTAL", "Revenu annuel", min_value=0.0, step=1000.0, format="%.0f")
-            credit = number("AMT_CREDIT", "Montant du crédit", min_value=0.0, step=1000.0, format="%.0f")
-            annuity = number("AMT_ANNUITY", "Annuité", min_value=0.0, step=100.0, format="%.0f")
-            goods = number("AMT_GOODS_PRICE", "Prix du bien financé", min_value=0.0, step=1000.0, format="%.0f")
-        with c2:
-            age = st.number_input("Âge (années)", 18, 100, int(round(abs(features["DAYS_BIRTH"]) / 365)),
-                                  key=f"sim_{client_id}_age")
-            children = number("CNT_CHILDREN", "Nombre d'enfants", min_value=0.0, step=1.0, format="%.0f")
-            education_options = categories["NAME_EDUCATION_TYPE"]
-            current = features.get("NAME_EDUCATION_TYPE")
-            education = st.selectbox(
-                "Niveau d'études", education_options,
-                index=education_options.index(current) if current in education_options else 0,
-                key=f"sim_{client_id}_edu",
-            )
-        with c3:
-            ext = {k: number(k, label(k) + " (vide = inconnu)", min_value=0.0, max_value=1.0, step=0.01, format="%.3f")
-                   for k in ("EXT_SOURCE_1", "EXT_SOURCE_2", "EXT_SOURCE_3")}
-        submitted = st.form_submit_button("Recalculer le score", type="primary")
+        with st.form(f"simulation_{client_id}"):
+            c1, c2, c3 = st.columns(3)
+            with c1:
+                income = number("AMT_INCOME_TOTAL", "Revenu annuel", min_value=0.0, step=1000.0, format="%.0f")
+                credit = number("AMT_CREDIT", "Montant du crédit", min_value=0.0, step=1000.0, format="%.0f")
+                annuity = number("AMT_ANNUITY", "Annuité", min_value=0.0, step=100.0, format="%.0f")
+                goods = number("AMT_GOODS_PRICE", "Prix du bien financé", min_value=0.0, step=1000.0, format="%.0f")
+            with c2:
+                age = st.number_input("Âge (années)", 18, 100, int(round(abs(features["DAYS_BIRTH"]) / 365)),
+                                      key=f"sim_{client_id}_age")
+                children = number("CNT_CHILDREN", "Nombre d'enfants", min_value=0.0, step=1.0, format="%.0f")
+                education_options = categories["NAME_EDUCATION_TYPE"]
+                current = features.get("NAME_EDUCATION_TYPE")
+                education = st.selectbox(
+                    "Niveau d'études", education_options,
+                    index=education_options.index(current) if current in education_options else 0,
+                    key=f"sim_{client_id}_edu",
+                )
+            with c3:
+                ext = {k: number(k, label(k) + " (vide = inconnu)", min_value=0.0, max_value=1.0, step=0.01, format="%.3f")
+                       for k in ("EXT_SOURCE_1", "EXT_SOURCE_2", "EXT_SOURCE_3")}
+            submitted = st.form_submit_button("Recalculer le score", type="primary")
 
-    if submitted:
-        payload = {k: v for k, v in features.items()}
-        payload.update({
-            "AMT_INCOME_TOTAL": income, "AMT_CREDIT": credit, "AMT_ANNUITY": annuity,
-            "AMT_GOODS_PRICE": goods, "DAYS_BIRTH": -age * 365, "CNT_CHILDREN": children,
-            "NAME_EDUCATION_TYPE": education, **ext,
-        })
-        try:
-            simulated = api_post("/predict", {"client_id": client_id, "features": payload})
-        except ApiError as exc:
-            st.error(str(exc))
-        else:
-            s1, s2, s3 = st.columns(3)
-            s1.metric("Score initial", pct(prediction["score"]))
-            s1.caption(f"Décision initiale : {decision_badge(prediction)}")
-            s2.metric("Score simulé", pct(simulated["score"]),
-                      f"{100 * (simulated['score'] - prediction['score']):+.1f} pts", delta_color="inverse")
-            s3.metric("Décision simulée", decision_badge(simulated))
-            for warning in simulated["warnings"]:
-                st.warning(warning)
+        if submitted:
+            payload = {k: v for k, v in features.items()}
+            payload.update({
+                "AMT_INCOME_TOTAL": income, "AMT_CREDIT": credit, "AMT_ANNUITY": annuity,
+                "AMT_GOODS_PRICE": goods, "DAYS_BIRTH": -age * 365, "CNT_CHILDREN": children,
+                "NAME_EDUCATION_TYPE": education, **ext,
+            })
+            try:
+                simulated = api_post("/predict", {"client_id": client_id, "features": payload})
+            except ApiError as exc:
+                st.error(str(exc))
+            else:
+                s1, s2, s3 = st.columns(3)
+                s1.metric("Score initial", pct(prediction["score"]))
+                s1.caption(f"Décision initiale : {decision_badge(prediction)}")
+                s2.metric("Score simulé", pct(simulated["score"]),
+                          f"{100 * (simulated['score'] - prediction['score']):+.1f} pts", delta_color="inverse")
+                s3.metric("Décision simulée", decision_badge(simulated))
+                for warning in simulated["warnings"]:
+                    st.warning(warning)
 
 
 # --------------------------------------------------------------------------- onglet Monitoring

@@ -21,9 +21,11 @@ COPY pyproject.toml uv.lock .python-version ./
 RUN --mount=type=cache,target=/root/.cache/uv \
     uv sync --frozen --no-default-groups --no-install-project
 
-# 2) Code et modèle
+# 2) Code, modèle et échantillon de démonstration (2 000 clients, utilisé quand la base complète
+#    n'est pas montée : déploiement cloud ; docker compose monte la base complète dans /data)
 COPY api/ api/
 COPY artifacts/model/ artifacts/model/
+COPY artifacts/demo/ artifacts/demo/
 
 # 3) Utilisateur non root ; logs/ accueille le journal des prédictions (volume conseillé)
 RUN useradd --create-home --uid 1000 app && mkdir -p /app/logs && chown app:app /app/logs

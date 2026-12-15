@@ -1,7 +1,8 @@
 # CI/CD du projet de scoring crédit
 #
 #  CI (chaque push et pull request) :
-#    1. tests       -> pytest : préprocessing, schémas Pydantic, routes de l'API, monitoring
+#    1. tests       -> pytest : préprocessing, schémas Pydantic, routes de l'API, monitoring,
+#                      échantillon de démonstration, dashboard (avec et sans base clients)
 #    2. api-image   -> build de l'image Docker de l'API + test de fumée du conteneur
 #    3. dashboard-image -> build de l'image du dashboard + vérification de démarrage
 #  CD (push sur main uniquement) :
@@ -35,8 +36,8 @@ jobs:
           version: "0.9.8"
           enable-cache: true
 
-      - name: Installer Python 3.13 et les dépendances (API + tests)
-        run: uv sync --frozen --no-default-groups --group dev
+      - name: Installer Python 3.13 et les dépendances (API, dashboard + tests)
+        run: uv sync --frozen --no-default-groups --group dev --group dashboard
 
       - name: Lancer les tests
         run: uv run --no-sync pytest -v

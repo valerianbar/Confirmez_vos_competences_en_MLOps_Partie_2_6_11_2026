@@ -6,7 +6,9 @@ Produit tout ce dont l'API a besoin, sans dépendre de MLflow au runtime :
 - ``artifacts/model/metadata.json``  : version, seuil métier, métriques, schéma des features ;
 - ``artifacts/clients.parquet``      : demandes brutes de ``application_test.csv`` (clients à scorer) ;
 - ``artifacts/reference.parquet``    : échantillon d'entraînement + TARGET + score
-                                       (comparaison client / population et référence de dérive).
+                                       (comparaison client / population et référence de dérive) ;
+- ``artifacts/demo/``                 : petit échantillon des deux, versionné et embarqué dans
+                                       l'image Docker (déploiement cloud) : scripts/make_demo_data.py.
 
 Usage :  uv run python scripts/export_model.py
 """
@@ -35,6 +37,7 @@ from api.preprocessing import (  # noqa: E402
     TARGET_COL,
     build_dummy_columns,
 )
+from scripts.make_demo_data import make_demo_data  # noqa: E402
 
 
 def parse_args() -> argparse.Namespace:
@@ -110,6 +113,10 @@ def main() -> None:
     print(f"Modèle {args.model_name} v{mv.version} (@{args.alias}) exporté vers {model_dir}")
     print(f"  seuil métier = {metadata['threshold']} | {len(feature_columns)} features")
     print(f"  clients : {len(test)} | référence : {len(reference)} lignes")
+
+    # 4) Échantillon de démonstration (versionné) : son score doit suivre le modèle exporté
+    demo_clients, demo_reference = make_demo_data(args.out_dir)
+    print(f"  démonstration : {len(demo_clients)} clients | {len(demo_reference)} lignes -> {args.out_dir / 'demo'}")
 
 
 if __name__ == "__main__":

@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Test de fumée d'une API déployée (conteneur Docker, CI) :
-# santé, prédiction valide, entrée invalide rejetée par Pydantic (422).
+# santé, base clients chargée (échantillon de démonstration dans l'image), prédiction valide,
+# entrée invalide rejetée par Pydantic (422).
 #
 # Usage : scripts/smoke_test.sh [URL]      (défaut : http://127.0.0.1:8000)
 set -euo pipefail
@@ -12,6 +13,12 @@ for _ in $(seq 1 30); do
   sleep 2
 done
 echo "health  : $(curl -fsS "$URL/health")"
+
+# Base clients : sans elle, le dashboard ne peut charger aucun client (image déployée sur Render).
+client_id=$(curl -fsS "$URL/clients?limit=1" | python3 -c "import json, sys; print(json.load(sys.stdin)['ids'][0])")
+client=$(curl -fsS "$URL/clients/$client_id/predict")
+echo "client  : $client_id -> $client"
+python3 -c "import json, sys; r = json.loads(sys.argv[1]); assert 0 <= r['score'] <= 1, r" "$client"
 
 payload='{"features": {"CODE_GENDER": "F", "AMT_INCOME_TOTAL": 135000, "AMT_CREDIT": 568800,
           "DAYS_BIRTH": -19241, "EXT_SOURCE_2": 0.79, "EXT_SOURCE_3": 0.16}}'
@@ -33,4 +40,4 @@ for invalid in '{"features": {"EXT_SOURCE_1": 2}}' '{"features": {"AMT_CREDIT": 
     exit 1
   fi
 done
-echo "OK : santé, prédiction et validation des entrées (422)"
+echo "OK : santé, base clients, prédiction et validation des entrées (422)"

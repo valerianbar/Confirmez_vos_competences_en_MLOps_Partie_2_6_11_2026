@@ -1,5 +1,5 @@
-# Seuls pyproject.toml, uv.lock, .python-version, api/, dashboard/ et artifacts/model/
-# sont utiles aux images : tout le reste est exclu du contexte de build.
+# Seuls pyproject.toml, uv.lock, .python-version, api/, dashboard/, artifacts/model/ et
+# artifacts/demo/ sont utiles aux images : tout le reste est exclu du contexte de build.
 .git
 .github
 .venv
@@ -20,6 +20,7 @@ mlartifacts/
 mlflow.db
 logs/
 catboost_info/
+# base complète (montée par docker compose) ; artifacts/demo/ reste dans le contexte
 artifacts/*.parquet
 *.csv
 *.ipynb
