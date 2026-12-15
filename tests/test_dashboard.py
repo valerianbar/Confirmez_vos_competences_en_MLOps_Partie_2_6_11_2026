@@ -4,9 +4,12 @@ Sans base clients (image déployée sans données), le dashboard ne doit pas pla
 qui ont besoin d'un client l'indiquent, Monitoring et Modèle restent affichés.
 """
 
+import base64
+import json
 import socket
 import threading
 import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import pytest
@@ -78,3 +81,65 @@ def test_dashboard_avec_base_clients(live_api, clients_raw):
     assert not at.exception
     assert any(e.value.startswith("Client 1 :") for e in at.error)
     assert any(h.value == "Suivi des prédictions servies par l'API" for h in at.subheader)  # Monitoring intact
+
+
+def test_historique_prometheus_selon_la_configuration(live_api, monkeypatch):
+    live_api(with_clients=True)  # le fixture configure un Prometheus injoignable
+    at = run_dashboard()
+    assert not at.exception
+    assert any("Prometheus injoignable" in w.value for w in at.warning)
+
+    monkeypatch.delenv("PROMETHEUS_URL")  # déploiement sans Prometheus (Render) : aucune requête
+    at = run_dashboard()
+    assert not at.exception
+    assert any("ne sont pas déployés ici" in i.value for i in at.info)
+    assert not any("Prometheus injoignable" in w.value for w in at.warning)
+
+
+@pytest.fixture
+def hosted_prometheus():
+    """Faux Prometheus hébergé (type Grafana Cloud) : authentification HTTP Basic obligatoire."""
+    expected = "Basic " + base64.b64encode(b"123456:jeton-lecture").decode()
+    seen = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            seen.append(self.headers.get("Authorization"))
+            ok = self.headers.get("Authorization") == expected
+            body = {"status": "success", "data": {"resultType": "matrix", "result": []}} if ok else {"error": "unauthorized"}
+            payload = json.dumps(body).encode()
+            self.send_response(200 if ok else 401)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+        def log_message(self, *args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    yield f"http://127.0.0.1:{server.server_address[1]}/api/prom", seen
+    server.shutdown()
+
+
+def test_historique_prometheus_heberge_authentifie(live_api, hosted_prometheus, monkeypatch):
+    live_api(with_clients=True)
+    url, seen = hosted_prometheus
+    monkeypatch.setenv("PROMETHEUS_URL", url)
+    monkeypatch.setenv("PROMETHEUS_USER", "123456")
+    monkeypatch.setenv("GRAFANA_URL", "https://exemple.grafana.net")
+
+    monkeypatch.setenv("PROMETHEUS_TOKEN", "mauvais-jeton")
+    at = run_dashboard()
+    assert not at.exception
+    assert any("refuse l'accès (code 401)" in w.value for w in at.warning)
+
+    st.cache_data.clear()
+    seen.clear()
+    monkeypatch.setenv("PROMETHEUS_TOKEN", "jeton-lecture")
+    at = run_dashboard()
+    assert not at.exception
+    assert seen and all(h and h.startswith("Basic ") for h in seen)  # chaque requête est authentifiée
+    assert not any("Historique" in w.value or "refuse" in w.value for w in at.warning)
+    assert any("Grafana Cloud · tableaux de bord et alertes : https://exemple.grafana.net" in c.value for c in at.caption)

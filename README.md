@@ -230,6 +230,7 @@ réponses de l'API sont elles aussi décrites par des modèles Pydantic (visible
 
 ```bash
 uv run streamlit run dashboard/app.py      # http://localhost:8501 (l'API doit tourner)
+# avec l'historique Prometheus de docker compose : PROMETHEUS_URL=http://127.0.0.1:9090 uv run streamlit run dashboard/app.py
 ```
 
 Le dashboard n'interroge que l'API (variable `API_URL`, par défaut `http://127.0.0.1:8000`) :
@@ -321,7 +322,7 @@ http://127.0.0.1:9090/alerts.
 **distribution référence vs production** d'une variable au choix, et historique Prometheus :
 **PSI dans le temps** (score + 3 variables), **prédictions par minute** par décision et
 **latence p95**, **CPU et mémoire de l'API** (avec le coût CPU d'une prédiction) et temps
-d'exécution par fonction. Sans Prometheus (lancement sans Docker), cette dernière partie affiche un
+d'exécution par fonction. Sans Prometheus configuré (`PROMETHEUS_URL` absent, ex. Render), cette dernière partie affiche un
 message et le reste du dashboard fonctionne.
 
 ### Temps d'exécution de chaque fonction
@@ -366,7 +367,7 @@ uv run python scripts/simulate_traffic.py --n 350 --drift 0.4 --delay 0.25  # d�
 uv run pytest
 ```
 
-77 tests :
+79 tests :
 
 - `test_preprocessing.py` : préprocessing identique au notebook, non-régression des prédictions ;
 - `test_schemas.py` : schéma Pydantic aligné sur le modèle, cas valides et invalides
@@ -383,7 +384,8 @@ uv run pytest
 - `test_demo_data.py` : repli sur l'échantillon de démonstration, échantillon cohérent avec le
   modèle exporté (scores de la référence) ;
 - `test_dashboard.py` : dashboard Streamlit (`AppTest`) face à une vraie API, avec et sans base
-  clients, identifiant inconnu (aucun plantage, Monitoring et Modèle restent affichés).
+  clients, identifiant inconnu (aucun plantage, Monitoring et Modèle restent affichés) ;
+  historique Prometheus absent, injoignable ou hébergé avec authentification (faux Grafana Cloud).
 
 ## 🐳 Docker
 
@@ -450,9 +452,29 @@ chaque export pour que les scores de la référence suivent le modèle ; un test
 | Latence | ~0,3 s par prédiction, ~1,2 s avec l'explication SHAP | |
 
 Le service s'endort après 15 min sans trafic (réveil : ~1 min) et son disque est temporaire : le
-journal des prédictions (monitoring, dérive) repart de zéro à chaque redéploiement. Pas de
-Collector ni de Prometheus sur Render : la télémétrie se désactive d'elle-même et le dashboard
-affiche « Historique indisponible » pour cette partie.
+journal des prédictions (monitoring, dérive) repart de zéro à chaque redéploiement.
+
+**Télémétrie : Grafana Cloud.** Pas de Collector ni de Prometheus sur Render : l'API envoie ses
+métriques OpenTelemetry directement à [Grafana Cloud](https://grafana.com/products/cloud/)
+(Prometheus hébergé, OTLP/HTTP), où se trouvent les tableaux de bord et les alertes. Le dashboard
+Streamlit relit le même historique avec un jeton en lecture. Les jetons ne sont que dans les
+variables Render, jamais dans le dépôt ; seules des métriques agrégées partent (aucune donnée client).
+
+| Service | Variable | Valeur |
+|---|---|---|
+| API | `OTEL_EXPORTER_OTLP_ENDPOINT` | `https://otlp-gateway-prod-<région>.grafana.net/otlp` (Grafana Cloud → *OpenTelemetry* → *View connection details*) |
+| API | `OTEL_EXPORTER_OTLP_PROTOCOL` | `http/protobuf` |
+| API | `OTEL_EXPORTER_OTLP_HEADERS` | `Authorization=Basic <…>` (jeton `metrics:write`, généré sur la même page) |
+| API | `OTEL_SERVICE_NAME`, `OTEL_METRIC_EXPORT_INTERVAL` | `scoring-api`, `15000` |
+| Dashboard | `PROMETHEUS_URL` | `https://prometheus-prod-<…>.grafana.net/api/prom` (Grafana Cloud → *Prometheus* → *Details*) |
+| Dashboard | `PROMETHEUS_USER` | identifiant (*User*) de l'instance Prometheus, affiché sur la même page |
+| Dashboard | `PROMETHEUS_TOKEN` | jeton avec le droit `metrics:read` (*Access Policies*) |
+| Dashboard | `GRAFANA_URL` (facultatif) | `https://<stack>.grafana.net`, lien affiché sous les graphes |
+
+Sans ces variables, l'API désactive sa télémétrie et le dashboard affiche « Historique non
+configuré sur ce déploiement » pour cette partie. Quand le service gratuit est en veille, il
+n'envoie rien : l'historique a des trous. En local, `docker compose` garde son propre Collector,
+Prometheus et ses alertes.
 
 ## 🔁 CI/CD (GitHub Actions)
 

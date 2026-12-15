@@ -22,9 +22,17 @@ import streamlit as st
 # et tomber sur un autre service du même port (ex. un conteneur Docker), pas sur uvicorn.
 API_URL = os.getenv("API_URL", "http://127.0.0.1:8000").rstrip("/")
 # Prometheus (alimenté par OpenTelemetry) : historique des métriques, facultatif.
-PROMETHEUS_URL = os.getenv("PROMETHEUS_URL", "http://127.0.0.1:9090").rstrip("/")
+# Vide : pas d'historique Prometheus (déploiement sans Collector ni Prometheus, ex. Render). docker compose
+# le définit ; en local hors Docker : PROMETHEUS_URL=http://127.0.0.1:9090 uv run streamlit run dashboard/app.py
+PROMETHEUS_URL = os.getenv("PROMETHEUS_URL", "").rstrip("/")
 # Adresse de Prometheus vue du navigateur (dans docker compose, PROMETHEUS_URL est un nom interne).
 PROMETHEUS_PUBLIC_URL = os.getenv("PROMETHEUS_PUBLIC_URL", PROMETHEUS_URL).rstrip("/")
+# Prometheus hébergé (Grafana Cloud) : PROMETHEUS_URL = https://prometheus-prod-….grafana.net/api/prom,
+# authentification HTTP Basic avec l'identifiant de l'instance Prometheus et un jeton `metrics:read`.
+PROMETHEUS_USER = os.getenv("PROMETHEUS_USER", "")
+PROMETHEUS_TOKEN = os.getenv("PROMETHEUS_TOKEN", "")
+PROMETHEUS_AUTH = (PROMETHEUS_USER, PROMETHEUS_TOKEN) if PROMETHEUS_USER and PROMETHEUS_TOKEN else None
+GRAFANA_URL = os.getenv("GRAFANA_URL", "").rstrip("/")  # ex. https://<stack>.grafana.net (lien affiché)
 PSI_MIN_PREDICTIONS = 100
 DAYS_EMPLOYED_ANOMALY = 365243
 
@@ -225,6 +233,32 @@ class PrometheusError(RuntimeError):
     pass
 
 
+class PrometheusNotConfigured(PrometheusError):
+    """PROMETHEUS_URL non défini : l'historique n'est pas déployé dans cet environnement."""
+
+
+def require_prometheus() -> None:
+    if not PROMETHEUS_URL:
+        raise PrometheusNotConfigured("Prometheus non configuré (variable PROMETHEUS_URL)")
+
+
+def _prom_get(path: str, params: dict) -> list[dict]:
+    """Appel à l'API HTTP de Prometheus (authentifié si PROMETHEUS_USER / PROMETHEUS_TOKEN) : `data.result`."""
+    require_prometheus()
+    try:
+        response = requests.get(f"{PROMETHEUS_URL}{path}", params=params, auth=PROMETHEUS_AUTH, timeout=10)
+    except requests.RequestException as exc:
+        raise PrometheusError(f"Prometheus injoignable sur {PROMETHEUS_URL}") from exc
+    if response.status_code in (401, 403):
+        raise PrometheusError(
+            f"Prometheus refuse l'accès (code {response.status_code}) : vérifier PROMETHEUS_USER "
+            "(identifiant de l'instance Prometheus) et PROMETHEUS_TOKEN (jeton avec le droit metrics:read)"
+        )
+    if not response.ok:
+        raise PrometheusError(f"Prometheus a répondu {response.status_code} sur {PROMETHEUS_URL}{path}")
+    return response.json()["data"]["result"]
+
+
 def prom_range(query: str, minutes: int) -> pd.DataFrame:
     """Série temporelle PromQL sur les `minutes` dernières minutes (colonnes : time, labels, value)."""
     frame = _prom_range_utc(query, minutes)
@@ -236,18 +270,10 @@ def _prom_range_utc(query: str, minutes: int) -> pd.DataFrame:
     """Requête Prometheus mise en cache, heures en UTC (converties ensuite au fuseau du navigateur)."""
     end = time.time()
     step = max(15, minutes * 60 // 240)  # au plus ~240 points par série
-    try:
-        response = requests.get(
-            f"{PROMETHEUS_URL}/api/v1/query_range",
-            params={"query": query, "start": end - minutes * 60, "end": end, "step": step},
-            timeout=5,
-        )
-        response.raise_for_status()
-    except requests.RequestException as exc:
-        raise PrometheusError(f"Prometheus injoignable sur {PROMETHEUS_URL}") from exc
+    result = _prom_get("/api/v1/query_range", {"query": query, "start": end - minutes * 60, "end": end, "step": step})
     rows = [
         {"time": pd.Timestamp(float(t), unit="s", tz="UTC"), **serie["metric"], "value": float(v)}
-        for serie in response.json()["data"]["result"]
+        for serie in result
         for t, v in serie["values"]
     ]
     return pd.DataFrame(rows) if rows else pd.DataFrame(columns=["time", "value"])
@@ -256,12 +282,7 @@ def _prom_range_utc(query: str, minutes: int) -> pd.DataFrame:
 @st.cache_data(ttl=15, show_spinner=False)
 def prom_query(query: str) -> pd.DataFrame:
     """Requête PromQL instantanée (une ligne par série : labels + value)."""
-    try:
-        response = requests.get(f"{PROMETHEUS_URL}/api/v1/query", params={"query": query}, timeout=5)
-        response.raise_for_status()
-    except requests.RequestException as exc:
-        raise PrometheusError(f"Prometheus injoignable sur {PROMETHEUS_URL}") from exc
-    rows = [{**serie["metric"], "value": float(serie["value"][1])} for serie in response.json()["data"]["result"]]
+    rows = [{**serie["metric"], "value": float(serie["value"][1])} for serie in _prom_get("/api/v1/query", {"query": query})]
     return pd.DataFrame(rows) if rows else pd.DataFrame(columns=["value"])
 
 
@@ -768,14 +789,21 @@ with tab_monitoring:
         minutes = st.segmented_control(
             "Période", [15, 60, 360, 1440], default=60, required=True, key="prom_minutes",
             format_func=lambda m: f"{m} min" if m < 60 else f"{m // 60} h",
-        )
+        ) if PROMETHEUS_URL else 60
         try:
             score_psi = prom_range("max(scoring_drift_score_psi)", minutes)
-        except PrometheusError as exc:
+        except PrometheusNotConfigured:
             st.info(
+                "L'historique des métriques OpenTelemetry de l'API (PSI dans le temps, débit, latence, CPU, "
+                "temps par fonction) passe par l'OpenTelemetry Collector et Prometheus, qui ne sont pas "
+                "déployés ici : ils tournent en local avec `docker compose up --build`. Le journal des "
+                "prédictions et la dérive ci-dessus sont calculés en direct par l'API et restent à jour.",
+                title="Historique non configuré sur ce déploiement",
+            )
+        except PrometheusError as exc:
+            st.warning(
                 f"{exc}. L'historique est alimenté par les métriques OpenTelemetry de l'API, via "
-                "l'OpenTelemetry Collector et Prometheus. Pour lancer toute la chaîne : "
-                "`docker compose up --build`, puis ouvrir le dashboard sur http://127.0.0.1:8501.",
+                "l'OpenTelemetry Collector et Prometheus : vérifier qu'ils tournent (`docker compose ps`).",
                 title="Historique indisponible",
             )
         else:
@@ -920,12 +948,19 @@ with tab_monitoring:
                     "`uv run python scripts/profile_inference.py`."
                 )
 
-            st.caption(
-                f"Source : Prometheus ({PROMETHEUS_PUBLIC_URL}) · alertes de dérive (PSI > 0,25 pendant "
-                f"5 min) sur {PROMETHEUS_PUBLIC_URL}/alerts. L'API envoie ses mesures toutes les 15 s et "
-                "Prometheus les relève toutes les 15 s : ces graphes peuvent avoir jusqu'à 30 s de retard sur "
-                "le journal, et les débits sont lissés sur 1 à 5 min."
-            )
+            if PROMETHEUS_AUTH:  # Prometheus hébergé (Grafana Cloud) : l'API lui envoie ses métriques en OTLP
+                where = f" · tableaux de bord et alertes : {GRAFANA_URL}" if GRAFANA_URL else ""
+                st.caption(
+                    f"Source : Prometheus hébergé par Grafana Cloud{where}. L'API envoie ses mesures toutes "
+                    "les 15 s (sauf quand le service gratuit est en veille) ; les débits sont lissés sur 1 à 5 min."
+                )
+            else:
+                st.caption(
+                    f"Source : Prometheus ({PROMETHEUS_PUBLIC_URL}) · alertes de dérive (PSI > 0,25 pendant "
+                    f"5 min) sur {PROMETHEUS_PUBLIC_URL}/alerts. L'API envoie ses mesures toutes les 15 s et "
+                    "Prometheus les relève toutes les 15 s : ces graphes peuvent avoir jusqu'à 30 s de retard sur "
+                    "le journal, et les débits sont lissés sur 1 à 5 min."
+                )
 
         st.divider()
         st.markdown("#### Dernières prédictions")
