@@ -237,6 +237,10 @@ class PrometheusNotConfigured(PrometheusError):
     """PROMETHEUS_URL non défini : l'historique n'est pas déployé dans cet environnement."""
 
 
+class PrometheusAuthError(PrometheusError):
+    """Prometheus joint mais identifiants refusés (401/403) : l'adresse est bonne."""
+
+
 def require_prometheus() -> None:
     if not PROMETHEUS_URL:
         raise PrometheusNotConfigured("Prometheus non configuré (variable PROMETHEUS_URL)")
@@ -252,9 +256,10 @@ def _prom_get(path: str, params: dict) -> list[dict]:
     except requests.RequestException as exc:
         raise PrometheusError(f"Prometheus injoignable sur {PROMETHEUS_URL}") from exc
     if response.status_code in (401, 403):
-        raise PrometheusError(
+        raise PrometheusAuthError(
             f"Prometheus refuse l'accès (code {response.status_code}) : vérifier PROMETHEUS_USER "
-            "(identifiant de l'instance Prometheus) et PROMETHEUS_TOKEN (jeton avec le droit metrics:read)"
+            "(numéro de l'instance Prometheus, différent de celui de l'OTLP) et PROMETHEUS_TOKEN (jeton `glc_…` "
+            "d'une access policy avec le droit metrics:read sur cette stack, pas la valeur `Authorization=Basic …`)"
         )
     if not response.ok:
         raise PrometheusError(f"Prometheus a répondu {response.status_code} sur {PROMETHEUS_URL}{path}")
@@ -811,7 +816,7 @@ with tab_monitoring:
                 "L'historique est alimenté par les métriques OpenTelemetry de l'API, via l'OpenTelemetry "
                 "Collector et Prometheus : vérifier qu'ils tournent (`docker compose ps`)."
             )
-            st.warning(f"{exc}. {hint}", title="Historique indisponible")
+            st.warning(exc if isinstance(exc, PrometheusAuthError) else f"{exc}. {hint}", title="Historique indisponible")
         else:
             if drift is not None and drift["n_current"] >= PSI_MIN_PREDICTIONS:
                 top = pd.DataFrame(drift["features"]).sort_values("psi", ascending=False).feature

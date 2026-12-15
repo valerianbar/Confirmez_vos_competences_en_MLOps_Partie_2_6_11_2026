@@ -142,7 +142,8 @@ def test_historique_prometheus_heberge_authentifie(live_api, hosted_prometheus, 
     monkeypatch.setenv("PROMETHEUS_TOKEN", "mauvais-jeton")
     at = run_dashboard()
     assert not at.exception
-    assert any("refuse l'accès (code 401)" in w.value for w in at.warning)
+    refused = next(w.value for w in at.warning if "refuse l'accès (code 401)" in w.value)
+    assert "PROMETHEUS_URL" not in refused  # l'adresse est bonne : seuls les identifiants sont en cause
 
     st.cache_data.clear()
     seen.clear()
