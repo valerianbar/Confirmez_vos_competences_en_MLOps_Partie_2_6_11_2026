@@ -11,6 +11,7 @@ import pandas as pd
 from catboost import CatBoostClassifier, Pool
 
 from api.preprocessing import FeatureSchema, preprocess
+from api.timing import timed
 
 MODEL_FILE = "model.cbm"
 METADATA_FILE = "metadata.json"
@@ -42,14 +43,21 @@ class ScoringModel:
     def version(self) -> str:
         return str(self.metadata["model_version"])
 
+    @timed
     def predict_proba(self, raw: pd.DataFrame) -> np.ndarray:
         """Probabilité estimée de défaut (classe 1) pour chaque demande brute."""
         features = preprocess(raw, self.schema)
+        return self._catboost_predict(features)
+
+    @timed
+    def _catboost_predict(self, features: pd.DataFrame) -> np.ndarray:
+        """Inférence CatBoost seule (mesurée à part du préprocessing)."""
         return self.model.predict_proba(features)[:, 1]
 
     def is_refused(self, score: float) -> bool:
         return score >= self.threshold
 
+    @timed
     def explain(self, raw: pd.DataFrame) -> Explanation:
         """Valeurs SHAP de la première ligne, regroupées par variable brute
         (les colonnes one-hot d'une même variable catégorielle sont sommées)."""
@@ -60,6 +68,7 @@ class ScoringModel:
         ordered = grouped.reindex(grouped.abs().sort_values(ascending=False).index)
         return Explanation(base_value=float(shap[-1]), contributions=ordered)
 
+    @timed
     def global_importance(self) -> pd.Series:
         """Importance globale (PredictionValuesChange), regroupée par variable brute."""
         importance = pd.Series(

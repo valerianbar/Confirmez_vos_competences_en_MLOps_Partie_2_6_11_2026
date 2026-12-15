@@ -74,3 +74,75 @@ def test_l_api_enregistre_les_predictions_servies(api):
     assert api.post("/predict", json={"features": {"EXT_SOURCE_2": 0.5}}).status_code == 200
     assert api.post("/predict", json={"features": {"EXT_SOURCE_2": 2}}).status_code == 422  # non comptée
     assert sum(p.value for p in points(reader, "scoring.predictions")) == 1
+
+
+def test_temps_d_execution_par_fonction(api):
+    """Le décorateur @timed publie la durée de chaque fonction du projet appelée par la requête."""
+    from api.timing import use_histogram
+
+    reader = InMemoryMetricReader()
+    telemetry = ScoringTelemetry(build_meter_provider([reader]))
+    use_histogram(telemetry.function_duration)
+    try:
+        assert api.post("/predict", json={"features": {"EXT_SOURCE_2": 0.5}}).status_code == 200
+    finally:
+        use_histogram(api.app.state.telemetry.function_duration)
+    calls = {p.attributes["function"]: p.count for p in points(reader, "scoring.function.duration")}
+    for function in ("_payload_frame", "_score_and_log", "ScoringModel.predict_proba", "preprocess",
+                     "ScoringModel._catboost_predict", "PredictionLogger.log"):
+        assert calls[function] == 1, function
+    durations = {p.attributes["function"]: p.sum for p in points(reader, "scoring.function.duration")}
+    # Fonctions imbriquées : l'englobante dure au moins autant que ce qu'elle appelle.
+    assert durations["ScoringModel.predict_proba"] >= durations["preprocess"] + durations["ScoringModel._catboost_predict"]
+
+
+def test_timed_sans_histogramme_et_avec_exception():
+    from api.timing import timed, use_histogram
+
+    recorded = []
+
+    class Histogram:
+        def record(self, amount, attributes=None):
+            recorded.append((amount, attributes))
+
+    @timed
+    def boom():
+        raise ValueError("erreur")
+
+    use_histogram(None)
+    with pytest.raises(ValueError):
+        boom()
+    assert recorded == []  # pas d'histogramme branché : simple appel
+
+    use_histogram(Histogram())
+    try:
+        with pytest.raises(ValueError):
+            boom()
+    finally:
+        use_histogram(None)
+    [(amount, attributes)] = recorded  # mesurée même en cas d'exception
+    assert amount >= 0 and attributes == {"function": "test_timed_sans_histogramme_et_avec_exception.<locals>.boom"}
+
+
+def test_consommation_cpu_et_memoire_du_processus():
+    """L'instrumentation système publie CPU, mémoire et threads du processus de l'API."""
+    from opentelemetry.instrumentation.system_metrics import SystemMetricsInstrumentor
+
+    from api.telemetry import instrument_system_metrics
+
+    assert instrument_system_metrics(build_meter_provider()) is False  # export désactivé : rien
+
+    reader = InMemoryMetricReader()
+    try:
+        assert instrument_system_metrics(build_meter_provider([reader])) is True
+        sum(i * i for i in range(200_000))  # un peu de calcul
+        cpu = {p.attributes["type"]: p.value for p in points(reader, "process.cpu.time")}
+        assert set(cpu) == {"user", "system"} and cpu["user"] > 0
+        [memory] = points(reader, "process.memory.usage")
+        assert memory.value > 10 * 2**20  # au moins 10 Mio de mémoire physique
+        [threads] = points(reader, "process.thread.count")
+        assert threads.value >= 1
+        [utilization] = points(reader, "process.cpu.utilization")
+        assert 0 <= utilization.value <= 1  # part de tous les cœurs de la machine
+    finally:
+        SystemMetricsInstrumentor().uninstrument()

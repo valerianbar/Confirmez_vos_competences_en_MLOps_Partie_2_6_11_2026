@@ -10,7 +10,8 @@ from __future__ import annotations
 
 import os
 import time
-from datetime import datetime
+from datetime import datetime, tzinfo
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import pandas as pd
 import plotly.graph_objects as go
@@ -26,7 +27,19 @@ PROMETHEUS_URL = os.getenv("PROMETHEUS_URL", "http://127.0.0.1:9090").rstrip("/"
 PROMETHEUS_PUBLIC_URL = os.getenv("PROMETHEUS_PUBLIC_URL", PROMETHEUS_URL).rstrip("/")
 PSI_MIN_PREDICTIONS = 100
 DAYS_EMPLOYED_ANOMALY = 365243
-LOCAL_TZ = datetime.now().astimezone().tzinfo
+
+
+def browser_timezone() -> tzinfo:
+    """Fuseau horaire du navigateur (le conteneur Docker du dashboard est en UTC), sinon celui de la machine."""
+    try:
+        if st.context.timezone:
+            return ZoneInfo(st.context.timezone)
+    except (ZoneInfoNotFoundError, ValueError):
+        pass
+    return datetime.now().astimezone().tzinfo
+
+
+LOCAL_TZ = browser_timezone()
 
 st.set_page_config(page_title="Scoring crédit", page_icon="💳", layout="wide")
 
@@ -212,9 +225,15 @@ class PrometheusError(RuntimeError):
     pass
 
 
-@st.cache_data(ttl=15, show_spinner=False)
 def prom_range(query: str, minutes: int) -> pd.DataFrame:
     """Série temporelle PromQL sur les `minutes` dernières minutes (colonnes : time, labels, value)."""
+    frame = _prom_range_utc(query, minutes)
+    return frame.assign(time=frame["time"].dt.tz_convert(LOCAL_TZ)) if len(frame) else frame
+
+
+@st.cache_data(ttl=15, show_spinner=False)
+def _prom_range_utc(query: str, minutes: int) -> pd.DataFrame:
+    """Requête Prometheus mise en cache, heures en UTC (converties ensuite au fuseau du navigateur)."""
     end = time.time()
     step = max(15, minutes * 60 // 240)  # au plus ~240 points par série
     try:
@@ -227,11 +246,53 @@ def prom_range(query: str, minutes: int) -> pd.DataFrame:
     except requests.RequestException as exc:
         raise PrometheusError(f"Prometheus injoignable sur {PROMETHEUS_URL}") from exc
     rows = [
-        {"time": pd.Timestamp(float(t), unit="s", tz="UTC").tz_convert(LOCAL_TZ), **serie["metric"], "value": float(v)}
+        {"time": pd.Timestamp(float(t), unit="s", tz="UTC"), **serie["metric"], "value": float(v)}
         for serie in response.json()["data"]["result"]
         for t, v in serie["values"]
     ]
     return pd.DataFrame(rows) if rows else pd.DataFrame(columns=["time", "value"])
+
+
+@st.cache_data(ttl=15, show_spinner=False)
+def prom_query(query: str) -> pd.DataFrame:
+    """Requête PromQL instantanée (une ligne par série : labels + value)."""
+    try:
+        response = requests.get(f"{PROMETHEUS_URL}/api/v1/query", params={"query": query}, timeout=5)
+        response.raise_for_status()
+    except requests.RequestException as exc:
+        raise PrometheusError(f"Prometheus injoignable sur {PROMETHEUS_URL}") from exc
+    rows = [{**serie["metric"], "value": float(serie["value"][1])} for serie in response.json()["data"]["result"]]
+    return pd.DataFrame(rows) if rows else pd.DataFrame(columns=["value"])
+
+
+def prom_scalar(query: str) -> float | None:
+    """Valeur actuelle d'une requête PromQL qui renvoie une seule série (None si pas de donnée)."""
+    result = prom_query(query)
+    return None if result.empty or pd.isna(result["value"].iloc[0]) else float(result["value"].iloc[0])
+
+
+# CPU du processus de l'API (instrumentation système OpenTelemetry) : rate(temps CPU) = cœurs occupés.
+CPU_RATE = "sum by (type) (rate(process_cpu_time_seconds_total[1m]))"
+CPU_MODES = {"user": ("Utilisateur", "s1"), "system": ("Système", "s2")}
+
+
+def function_timings(minutes: int) -> pd.DataFrame:
+    """Temps d'exécution des fonctions @timed de l'API sur la période (métrique OpenTelemetry)."""
+    metric, window = "scoring_function_duration_milliseconds", f"{minutes}m"
+    queries = {
+        "appels": f"sum by (function) (increase({metric}_count[{window}]))",
+        "total_ms": f"sum by (function) (increase({metric}_sum[{window}]))",
+        "p95_ms": f"histogram_quantile(0.95, sum by (le, function) (rate({metric}_bucket[{window}])))",
+    }
+    results = {name: prom_query(query) for name, query in queries.items()}
+    if any(result.empty for result in results.values()):
+        return pd.DataFrame()
+    frames = [result.set_index("function")["value"].rename(name) for name, result in results.items()]
+    table = pd.concat(frames, axis=1).reset_index().dropna()
+    table = table[table["appels"] > 0]
+    table["moyenne_ms"] = table["total_ms"] / table["appels"]
+    table["appels"] = table["appels"].round().astype(int)  # increase() extrapole : valeur décimale
+    return table.sort_values("total_ms", ascending=False)
 
 
 def add_psi_thresholds(fig: go.Figure, axis: str = "y") -> None:
@@ -523,7 +584,13 @@ with tab_sim:
 with tab_monitoring:
     head, refresh = st.columns([4, 1])
     head.subheader("Suivi des prédictions servies par l'API")
-    refresh.button("🔄 Rafraîchir", width="stretch")
+    if refresh.button("🔄 Rafraîchir", width="stretch",
+                      help="Relit le journal de l'API et Prometheus (sans attendre l'expiration du cache)."):
+        # Le clic relance déjà la page ; il faut en plus vider le cache (15 s) des requêtes Prometheus,
+        # sinon l'historique, le CPU et le temps par fonction resteraient identiques.
+        _prom_range_utc.clear()
+        prom_query.clear()
+    refresh.caption(f"Mis à jour à {datetime.now(LOCAL_TZ):%H:%M:%S}")
     summary = api_get("/monitoring/summary")
 
     if summary["n_predictions"] == 0:
@@ -743,9 +810,91 @@ with tab_monitoring:
                                            hovertemplate="%{x|%H:%M:%S}<br>%{y:.1f} ms<extra></extra>"))
                 fig.update_layout(showlegend=False, yaxis=dict(title="ms", rangemode="tozero"))
                 chart(fig, height=280)
+            st.markdown("##### Consommation du processus de l'API")
+            cpu_now = prom_scalar(f"sum({CPU_RATE})")
+            cpu_per_prediction = prom_scalar(
+                # au moins 6 prédictions / min : sinon le travail de fond, divisé par presque rien, gonfle le chiffre
+                f"sum({CPU_RATE}) / (sum(rate(scoring_predictions_total[1m])) > 0.1)"
+            )
+            memory = prom_scalar("sum(process_memory_usage_bytes)")
+            threads = prom_scalar("sum(process_thread_count)")
+            t1, t2, t3, t4 = st.columns(4)
+            t1.metric("CPU (% d'un cœur)", "—" if cpu_now is None else f"{100 * cpu_now:.1f} %",
+                      help="Moyenne sur la dernière minute. 100 % = un cœur occupé en continu.")
+            t2.metric("CPU par prédiction", "—" if cpu_per_prediction is None else f"{1000 * cpu_per_prediction:.1f} ms",
+                      help="Temps CPU consommé ÷ prédictions sur la dernière minute (moins de 6 prédictions / min : —).")
+            t3.metric("Mémoire (RSS)", "—" if memory is None else f"{memory / 2**20:.0f} Mio")
+            t4.metric("Threads", "—" if threads is None else f"{threads:.0f}")
+
+            col_cpu, col_memory = st.columns(2)
+            with col_cpu:
+                st.markdown("##### CPU de l'API")
+                cpu = prom_range(f"100 * {CPU_RATE}", minutes)
+                fig = go.Figure()
+                for mode, (mode_label, mode_color) in CPU_MODES.items():
+                    part = cpu[cpu["type"] == mode] if "type" in cpu else cpu.iloc[0:0]
+                    fig.add_scatter(x=part.time, y=part.value, mode="lines", name=mode_label, stackgroup="cpu",
+                                    line=dict(color=C[mode_color], width=1.5),
+                                    hovertemplate=f"%{{x|%H:%M:%S}}<br>{mode_label} %{{y:.1f}} %<extra></extra>")
+                fig.update_layout(yaxis=dict(title="% d'un cœur", rangemode="tozero"))
+                chart(fig, height=280)
+            with col_memory:
+                st.markdown("##### Mémoire de l'API (RSS)")
+                rss = prom_range("sum(process_memory_usage_bytes) / 2^20", minutes)
+                fig = go.Figure(go.Scatter(x=rss.time, y=rss.value, mode="lines",
+                                           line=dict(color=C["s1"], width=2),
+                                           hovertemplate="%{x|%H:%M:%S}<br>%{y:.0f} Mio<extra></extra>"))
+                fig.update_layout(showlegend=False, yaxis=dict(title="Mio", rangemode="tozero"))
+                chart(fig, height=280)
+            st.caption(
+                "100 % = un cœur de processeur occupé en continu. Utilisateur : calcul Python, pandas et "
+                "CatBoost ; système : noyau (réseau, fichiers, SQLite). Le CPU par prédiction inclut le travail "
+                "de fond de l'API (calcul de la dérive à chaque export des métriques)."
+            )
+
+            st.markdown("##### Temps d'exécution par fonction de l'API")
+            timings = function_timings(minutes)
+            if timings.empty:
+                st.caption("Pas encore de mesure sur cette période : envoyer quelques prédictions.")
+            else:
+                ordered = timings.sort_values("moyenne_ms", ascending=True)  # la plus lente en haut
+                fig = go.Figure()
+                fig.add_bar(x=ordered.moyenne_ms, y=ordered.function, orientation="h", name="Moyenne",
+                            marker_color=C["s1"], hovertemplate="%{y}<br>moyenne %{x:.2f} ms<extra></extra>")
+                fig.add_bar(x=ordered.p95_ms, y=ordered.function, orientation="h", name="p95",
+                            marker_color=C["s2"], hovertemplate="%{y}<br>p95 %{x:.2f} ms<extra></extra>")
+                fig.update_layout(barmode="group", bargap=0.25, xaxis=dict(title="ms par appel", rangemode="tozero"))
+                chart(fig, height=34 * len(ordered) + 120)
+                total = timings["total_ms"].sum()
+                st.dataframe(
+                    timings.assign(part=timings["total_ms"] / total if total else 0.0)[
+                        ["function", "appels", "moyenne_ms", "p95_ms", "total_ms", "part"]
+                    ],
+                    hide_index=True, width="stretch",
+                    column_config={
+                        "function": st.column_config.TextColumn("fonction"),
+                        "appels": st.column_config.NumberColumn("appels (≈)", format="%d"),
+                        "moyenne_ms": st.column_config.NumberColumn("moyenne (ms)", format="%.2f"),
+                        "p95_ms": st.column_config.NumberColumn("p95 (ms)", format="%.2f"),
+                        "total_ms": st.column_config.NumberColumn("temps total (ms)", format="%.0f"),
+                        "part": st.column_config.ProgressColumn("part du temps mesuré", min_value=0, max_value=1,
+                                                                format="percent"),
+                    },
+                )
+                st.caption(
+                    "Mesuré en continu par le décorateur @timed (OpenTelemetry). Les fonctions sont imbriquées : "
+                    "_score_and_log inclut ScoringModel.predict_proba, qui inclut preprocess et "
+                    "ScoringModel._catboost_predict. Le nombre d'appels est estimé par Prometheus (increase), "
+                    "un peu sous-estimé juste après un démarrage. Pour le détail de toutes les fonctions "
+                    "(pandas, CatBoost…) : "
+                    "`uv run python scripts/profile_inference.py`."
+                )
+
             st.caption(
                 f"Source : Prometheus ({PROMETHEUS_PUBLIC_URL}) · alertes de dérive (PSI > 0,25 pendant "
-                f"5 min) sur {PROMETHEUS_PUBLIC_URL}/alerts."
+                f"5 min) sur {PROMETHEUS_PUBLIC_URL}/alerts. L'API envoie ses mesures toutes les 15 s et "
+                "Prometheus les relève toutes les 15 s : ces graphes peuvent avoir jusqu'à 30 s de retard sur "
+                "le journal, et les débits sont lissés sur 1 à 5 min."
             )
 
         st.divider()

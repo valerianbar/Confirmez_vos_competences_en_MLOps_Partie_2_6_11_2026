@@ -15,6 +15,8 @@ from dataclasses import dataclass
 
 import pandas as pd
 
+from api.timing import timed
+
 ID_COL = "SK_ID_CURR"
 TARGET_COL = "TARGET"
 DAYS_EMPLOYED_ANOMALY = 365243
@@ -77,6 +79,7 @@ def build_dummy_columns(
     return dummies
 
 
+@timed
 def preprocess(raw: pd.DataFrame, schema: FeatureSchema) -> pd.DataFrame:
     """Transforme des demandes brutes en matrice de features (float) pour le modèle.
 

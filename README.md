@@ -294,11 +294,24 @@ vers un **OpenTelemetry Collector**, qui les expose à **Prometheus** :
 | `scoring.drift.psi` | `scoring_drift_psi{feature}` | PSI de chaque variable suivie |
 | `scoring.drift.score_psi` | `scoring_drift_score_psi` | PSI du score |
 | `scoring.drift.window` | `scoring_drift_window` | taille de la fenêtre de calcul |
+| `scoring.function.duration` | `scoring_function_duration_milliseconds_bucket{function}` | temps d'exécution de chaque fonction du projet (`@timed`) |
 | *(FastAPI natif)* | `http_server_request_duration_seconds_bucket{http_route, …}` | durée des requêtes par route |
+| `process.cpu.time` | `process_cpu_time_seconds_total{type="user"\|"system"}` | temps CPU du processus de l'API ; `rate(...)` = cœurs occupés |
+| `process.cpu.utilization` | `process_cpu_utilization_ratio` | part de **tous** les cœurs de la machine |
+| `process.memory.usage` | `process_memory_usage_bytes` | mémoire physique (RSS) |
+| `process.thread.count` | `process_thread_count` | nombre de threads |
 
 L'export n'est actif que si `OTEL_EXPORTER_OTLP_ENDPOINT` est défini (c'est le cas dans
 `docker compose`) : en local, en test et en CI, les métriques ne font rien. Les métriques HTTP
-viennent de l'instrumentation OpenTelemetry **native** de FastAPI (`FastAPI(telemetry=...)`).
+viennent de l'instrumentation OpenTelemetry **native** de FastAPI (`FastAPI(telemetry=...)`), et
+la consommation CPU / mémoire de l'instrumentation standard `opentelemetry-instrumentation-system-metrics`
+(psutil), limitée au processus de l'API. Pas de métrique GPU : CatBoost prédit sur CPU, et Docker
+Desktop sur Mac ne donne pas accès au GPU.
+
+```text
+100 * sum by (type) (rate(process_cpu_time_seconds_total[1m]))                                    # CPU, % d'un cœur
+sum(rate(process_cpu_time_seconds_total[1m])) / sum(rate(scoring_predictions_total[1m])) * 1000   # ms CPU par prédiction
+```
 
 **Alertes** ([`observability/alerts.yml`](observability/alerts.yml)) : `DeriveForteVariable`
 (PSI > 0,25 pendant 5 min), `DeriveDuScore` et `DeriveModereeVariable`, visibles sur
@@ -307,8 +320,36 @@ http://127.0.0.1:9090/alerts.
 **Dashboard** (onglet Monitoring) : nombre de variables stables / en dérive, **PSI par variable**,
 **distribution référence vs production** d'une variable au choix, et historique Prometheus :
 **PSI dans le temps** (score + 3 variables), **prédictions par minute** par décision et
-**latence p95**. Sans Prometheus (lancement sans Docker), cette dernière partie affiche un
+**latence p95**, **CPU et mémoire de l'API** (avec le coût CPU d'une prédiction) et temps
+d'exécution par fonction. Sans Prometheus (lancement sans Docker), cette dernière partie affiche un
 message et le reste du dashboard fonctionne.
+
+### Temps d'exécution de chaque fonction
+
+Deux niveaux complémentaires :
+
+| | En continu (production) | Ponctuel (profilage) |
+|---|---|---|
+| Outil | décorateur `@timed` ([`api/timing.py`](api/timing.py)) → OpenTelemetry → Prometheus | cProfile ([`scripts/profile_inference.py`](scripts/profile_inference.py)) |
+| Fonctions | les 17 fonctions clés de l'API (préprocessing, CatBoost, SHAP, journal, dérive…) | **toutes** les fonctions appelées, y compris pandas, CatBoost et Pydantic |
+| Coût | ~1 µs par appel | ralentit fortement l'exécution (×2 environ) : jamais dans l'API |
+| Où le lire | dashboard (Monitoring → *Temps d'exécution par fonction*) et PromQL | terminal, ou `uvx snakeviz logs/profile_inference.prof` |
+
+```bash
+uv run python scripts/profile_inference.py --n 300 --explain   # rejoue POST /predict + /explain sur de vrais clients
+```
+
+Dans Prometheus, temps moyen et p95 par fonction sur 5 minutes :
+
+```text
+sum by (function) (rate(scoring_function_duration_milliseconds_sum[5m])) / sum by (function) (rate(scoring_function_duration_milliseconds_count[5m]))
+histogram_quantile(0.95, sum by (le, function) (rate(scoring_function_duration_milliseconds_bucket[5m])))
+```
+
+Premier enseignement du profilage : **le préprocessing représente environ 75 % du temps d'une
+prédiction**, contre environ 11 % pour l'inférence CatBoost. L'encodage one-hot y est fait colonne par
+colonne (plus de 1 400 accès pandas à des chaînes Arrow par prédiction) : c'est la première
+optimisation à faire si la latence devient un enjeu.
 
 Démonstration complète :
 
@@ -325,7 +366,7 @@ uv run python scripts/simulate_traffic.py --n 350 --drift 0.4 --delay 0.25  # d�
 uv run pytest
 ```
 
-68 tests :
+72 tests :
 
 - `test_preprocessing.py` : préprocessing identique au notebook, non-régression des prédictions ;
 - `test_schemas.py` : schéma Pydantic aligné sur le modèle, cas valides et invalides
@@ -336,7 +377,9 @@ uv run pytest
 - `test_drift.py` : classes apprises sur la référence, PSI par comptages, détection d'un décalage
   et d'une hausse des valeurs manquantes, migration d'un ancien journal ;
 - `test_telemetry.py` : métriques OpenTelemetry lues en mémoire (`InMemoryMetricReader`),
-  export désactivé sans Collector.
+  export désactivé sans Collector, temps d'exécution par fonction (`@timed`), CPU et mémoire du
+  processus ;
+- `test_profiling.py` : le script cProfile voit chaque étape d'une prédiction.
 
 ## 🐳 Docker
 
@@ -399,6 +442,7 @@ tags `latest` et `sha-<commit>`), sans secret à configurer (`GITHUB_TOKEN`).
 │   ├── monitoring.py                         #   journal SQLite des prédictions + PSI
 │   ├── drift.py                              #   dérive des variables d'entrée (PSI par variable)
 │   ├── telemetry.py                          #   métriques OpenTelemetry
+│   ├── timing.py                             #   @timed : temps d'exécution de chaque fonction
 │   ├── schemas.py                            #   schémas Pydantic (entrées générées depuis metadata.json)
 │   └── config.py                             #   chemins configurables par variables d'environnement
 ├── dashboard/
@@ -407,6 +451,7 @@ tags `latest` et `sha-<commit>`), sans secret à configurer (`GITHUB_TOKEN`).
 ├── scripts/
 │   ├── export_model.py                       # registry MLflow (@champion) -> artifacts/
 │   ├── simulate_traffic.py                   # génère du trafic pour le monitoring
+│   ├── profile_inference.py                  # profilage cProfile d'une prédiction
 │   └── smoke_test.sh                         # test de fumée d'une API déployée
 ├── artifacts/model/                          # modèle exporté + metadata.json (versionnés)
 ├── artifacts/*.parquet                       # clients + référence (générés, non versionnés)

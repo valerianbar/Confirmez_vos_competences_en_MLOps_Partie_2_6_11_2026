@@ -24,6 +24,7 @@ from api.monitoring import (
     psi_from_counts,
     psi_status,
 )
+from api.timing import timed
 
 DRIFT_WINDOW = 500  # prédictions récentes comparées à la référence
 DRIFT_TOP_FEATURES = 20  # variables suivies : les plus importantes pour le modèle
@@ -139,6 +140,7 @@ class DriftMonitor:
         scores, current = self.logger.read_window(window or self.window)
         return scores, current.reindex(columns=self.features)
 
+    @timed
     def report(self, window: int | None = None) -> DriftReport:
         scores, current = self._current(window)
         n = len(current)
@@ -181,6 +183,7 @@ class DriftMonitor:
                 self._cache = (now, self.report())
             return self._cache[1]
 
+    @timed
     def distribution(self, feature: str, window: int | None = None) -> dict:
         """Répartition d'une variable suivie par classe : référence vs fenêtre récente."""
         _, current = self._current(window)

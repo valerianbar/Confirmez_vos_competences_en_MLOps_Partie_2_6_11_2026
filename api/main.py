@@ -39,10 +39,12 @@ from api.schemas import (
     PredictRequest,
     RawValue,
 )
-from api.telemetry import ScoringTelemetry, build_meter_provider
+from api.telemetry import ScoringTelemetry, build_meter_provider, instrument_system_metrics
+from api.timing import timed, use_histogram
 
 # Métriques OpenTelemetry : exportées seulement si OTEL_EXPORTER_OTLP_ENDPOINT est défini.
 telemetry = ScoringTelemetry(build_meter_provider())
+instrument_system_metrics(telemetry.provider)  # CPU, mémoire et threads du processus
 
 
 def _read_parquet(path: Path) -> pd.DataFrame | None:
@@ -65,8 +67,10 @@ async def lifespan(app: FastAPI):
     )
     app.state.telemetry = telemetry
     telemetry.attach(app.state.drift)
+    use_histogram(telemetry.function_duration)  # temps d'exécution des fonctions @timed
     yield
     telemetry.attach(None)
+    use_histogram(None)
 
 
 app = FastAPI(
@@ -128,6 +132,7 @@ def _to_json_value(value) -> RawValue:
     return value if isinstance(value, str) else float(value)
 
 
+@timed
 def _client_frame(request: Request, client_id: int) -> pd.DataFrame:
     clients: pd.DataFrame | None = request.app.state.clients
     if clients is None:
@@ -137,6 +142,7 @@ def _client_frame(request: Request, client_id: int) -> pd.DataFrame:
     return clients.loc[[client_id]].reset_index(drop=True)
 
 
+@timed
 def _payload_frame(model: ScoringModel, application: BaseModel) -> tuple[pd.DataFrame, list[str]]:
     """Convertit une demande déjà validée par Pydantic en DataFrame d'une ligne.
 
@@ -154,6 +160,7 @@ def _payload_frame(model: ScoringModel, application: BaseModel) -> tuple[pd.Data
     return pd.DataFrame([features]), warnings
 
 
+@timed
 def _score_and_log(
     request: Request, frame: pd.DataFrame, client_id: int | None, source: str, warnings: list[str]
 ) -> PredictionResponse:
@@ -193,6 +200,7 @@ def _score_and_log(
     )
 
 
+@timed
 def _explain(request: Request, frame: pd.DataFrame, client_id: int | None, top: int) -> ExplanationResponse:
     model = _model(request)
     explanation = model.explain(frame)

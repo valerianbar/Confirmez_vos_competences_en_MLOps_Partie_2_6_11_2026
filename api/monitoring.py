@@ -11,6 +11,8 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
+from api.timing import timed
+
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS predictions (
     id            INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -83,6 +85,7 @@ class PredictionLogger:
     def _connect(self) -> sqlite3.Connection:
         return sqlite3.connect(self.db_path)
 
+    @timed
     def log(
         self,
         *,
@@ -116,6 +119,7 @@ class PredictionLogger:
                 row,
             )
 
+    @timed
     def read(self, limit: int | None = None) -> pd.DataFrame:
         query = f"SELECT {_LOG_COLUMNS} FROM predictions ORDER BY id DESC"
         params: tuple = ()
@@ -127,6 +131,7 @@ class PredictionLogger:
         logs["client_id"] = logs["client_id"].astype("Int64")  # entier nullable
         return logs
 
+    @timed
     def read_window(self, limit: int) -> tuple[np.ndarray, pd.DataFrame]:
         """Scores et variables d'entrée des `limit` dernières prédictions qui les ont journalisées."""
         with closing(self._connect()) as conn:
@@ -142,6 +147,7 @@ class PredictionLogger:
         with closing(self._connect()) as conn, conn:
             return conn.execute("DELETE FROM predictions").rowcount
 
+    @timed
     def summary(self, reference_scores: np.ndarray | None, n_bins: int = 20) -> dict:
         logs = self.read()
         edges = np.linspace(0, 1, n_bins + 1)
