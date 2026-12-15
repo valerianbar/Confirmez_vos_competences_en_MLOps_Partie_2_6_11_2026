@@ -130,6 +130,15 @@ def test_historique_prometheus_heberge_authentifie(live_api, hosted_prometheus, 
     monkeypatch.setenv("PROMETHEUS_USER", "123456")
     monkeypatch.setenv("GRAFANA_URL", "https://exemple.grafana.net")
 
+    monkeypatch.setenv("PROMETHEUS_URL", "https://prometheus-prod-….grafana.net/api/prom")  # exemple recopié tel quel
+    monkeypatch.setenv("PROMETHEUS_TOKEN", "jeton-lecture")
+    at = run_dashboard()
+    assert not at.exception
+    warning = next(w.value for w in at.warning if "Prometheus" in w.value)
+    assert warning.startswith("Adresse Prometheus invalide") and "docker compose" not in warning
+
+    st.cache_data.clear()
+    monkeypatch.setenv("PROMETHEUS_URL", url)
     monkeypatch.setenv("PROMETHEUS_TOKEN", "mauvais-jeton")
     at = run_dashboard()
     assert not at.exception

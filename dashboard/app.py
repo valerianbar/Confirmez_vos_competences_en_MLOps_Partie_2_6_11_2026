@@ -247,6 +247,8 @@ def _prom_get(path: str, params: dict) -> list[dict]:
     require_prometheus()
     try:
         response = requests.get(f"{PROMETHEUS_URL}{path}", params=params, auth=PROMETHEUS_AUTH, timeout=10)
+    except (requests.exceptions.InvalidURL, requests.exceptions.MissingSchema) as exc:
+        raise PrometheusError(f"Adresse Prometheus invalide : {PROMETHEUS_URL}") from exc
     except requests.RequestException as exc:
         raise PrometheusError(f"Prometheus injoignable sur {PROMETHEUS_URL}") from exc
     if response.status_code in (401, 403):
@@ -801,11 +803,14 @@ with tab_monitoring:
                 title="Historique non configuré sur ce déploiement",
             )
         except PrometheusError as exc:
-            st.warning(
-                f"{exc}. L'historique est alimenté par les métriques OpenTelemetry de l'API, via "
-                "l'OpenTelemetry Collector et Prometheus : vérifier qu'ils tournent (`docker compose ps`).",
-                title="Historique indisponible",
+            hint = (
+                "Vérifier `PROMETHEUS_URL` : l'adresse de la source Prometheus de Grafana Cloud "
+                "(Connections → Data sources), terminée par `/api/prom`."
+                if PROMETHEUS_AUTH else
+                "L'historique est alimenté par les métriques OpenTelemetry de l'API, via l'OpenTelemetry "
+                "Collector et Prometheus : vérifier qu'ils tournent (`docker compose ps`)."
             )
+            st.warning(f"{exc}. {hint}", title="Historique indisponible")
         else:
             if drift is not None and drift["n_current"] >= PSI_MIN_PREDICTIONS:
                 top = pd.DataFrame(drift["features"]).sort_values("psi", ascending=False).feature
