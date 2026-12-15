@@ -466,7 +466,7 @@ variables Render, jamais dans le dépôt ; seules des métriques agrégées part
 | API | `OTEL_EXPORTER_OTLP_PROTOCOL` | `http/protobuf` |
 | API | `OTEL_EXPORTER_OTLP_HEADERS` | `Authorization=Basic <…>` (jeton `metrics:write`, généré sur la même page) |
 | API | `OTEL_SERVICE_NAME`, `OTEL_METRIC_EXPORT_INTERVAL` | `scoring-api`, `15000` |
-| Dashboard | `PROMETHEUS_URL` | `https://prometheus-prod-<…>.grafana.net/api/prom` (Grafana Cloud → *Prometheus* → *Details*) |
+| Dashboard | `PROMETHEUS_URL` | `https://prometheus-prod-<…>.grafana.net/api/prom` (grafana.com → stack → *Prometheus* → *Details*, sans `/push` ; pas l'adresse `.internal.grafana.net` de la source de données) |
 | Dashboard | `PROMETHEUS_USER` | identifiant (*User*) de l'instance Prometheus, affiché sur la même page |
 | Dashboard | `PROMETHEUS_TOKEN` | jeton avec le droit `metrics:read` (*Access Policies*) |
 | Dashboard | `GRAFANA_URL` (facultatif) | `https://<stack>.grafana.net`, lien affiché sous les graphes |

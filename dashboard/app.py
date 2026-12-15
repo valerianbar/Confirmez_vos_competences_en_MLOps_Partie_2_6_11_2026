@@ -804,8 +804,9 @@ with tab_monitoring:
             )
         except PrometheusError as exc:
             hint = (
-                "Vérifier `PROMETHEUS_URL` : l'adresse de la source Prometheus de Grafana Cloud "
-                "(Connections → Data sources), terminée par `/api/prom`."
+                "Vérifier `PROMETHEUS_URL` : l'adresse publique du Prometheus de Grafana Cloud (grafana.com → "
+                "ta stack → Prometheus → Details), terminée par `/api/prom`. Les adresses en `.internal.grafana.net` "
+                "(source de données vue depuis Grafana) ne sont joignables que depuis Grafana."
                 if PROMETHEUS_AUTH else
                 "L'historique est alimenté par les métriques OpenTelemetry de l'API, via l'OpenTelemetry "
                 "Collector et Prometheus : vérifier qu'ils tournent (`docker compose ps`)."
